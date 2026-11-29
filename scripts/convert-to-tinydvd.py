@@ -204,12 +204,13 @@ def scan_vts_vobus(vob_paths, fps, return_segments=False):
                     if duration_sec <= 0:
                         duration_sec = 0.5
 
+                    pts_reset = last_s_ptm is not None and s_ptm < last_s_ptm
                     new_segment = False
                     if segment_start_ptm is None:
                         new_segment = True
                     elif vob_id != 0 and last_vob_id not in (None, 0) and vob_id != last_vob_id:
                         new_segment = True
-                    elif last_s_ptm is not None and s_ptm < last_s_ptm:
+                    elif pts_reset:
                         new_segment = True
 
                     if new_segment:
@@ -223,6 +224,8 @@ def scan_vts_vobus(vob_paths, fps, return_segments=False):
                             "vob_path": vob_path,
                             "start_byte": file_offset,
                             "end_byte": file_offset + SECTOR_SIZE,
+                            "chunks": [[vob_path, file_offset, file_offset + SECTOR_SIZE]],
+                            "pts_reset": pts_reset,
                             "first_s_ptm": s_ptm,
                             "last_e_ptm": e_ptm,
                             "base_time_sec": base_time_sec,
@@ -234,6 +237,11 @@ def scan_vts_vobus(vob_paths, fps, return_segments=False):
                     else:
                         time_sec = base_time_sec + max(0.0, (s_ptm - segment_start_ptm) / 90000.0)
                         if current_seg is not None:
+                            chunks = current_seg["chunks"]
+                            if chunks[-1][0] == vob_path:
+                                chunks[-1][2] = file_offset + SECTOR_SIZE
+                            else:
+                                chunks.append([vob_path, file_offset, file_offset + SECTOR_SIZE])
                             current_seg["end_byte"] = file_offset + SECTOR_SIZE
                             current_seg["last_e_ptm"] = e_ptm
                             current_seg["duration_sec"] = (time_sec + duration_sec) - current_seg["base_time_sec"]
@@ -260,6 +268,11 @@ def scan_vts_vobus(vob_paths, fps, return_segments=False):
                     })
                 else:
                     if current_seg is not None:
+                        chunks = current_seg["chunks"]
+                        if chunks[-1][0] == vob_path:
+                            chunks[-1][2] = file_offset + SECTOR_SIZE
+                        else:
+                            chunks.append([vob_path, file_offset, file_offset + SECTOR_SIZE])
                         current_seg["end_byte"] = file_offset + SECTOR_SIZE
                         if is_video_sector(sector):
                             current_seg["video_sectors"] += 1
@@ -462,8 +475,24 @@ def finish_video(work_mkv, output_dir, video_name):
             os.remove(work_mkv)
 
 
+def needs_segmented_transcode(vob_paths, segments, is_menu):
+    """
+    Use per-VOB_ID encoding for menus, tiny VOBs, and multi-segment titles that
+    reset timestamps repeatedly or contain interior single-VOBU stills.
+    """
+    if not segments:
+        return False
+    if is_menu or (len(vob_paths) == 1 and os.path.getsize(vob_paths[0]) < 5 * 1024 * 1024):
+        return True
+    if len(segments) > 1:
+        pts_resets = sum(1 for s in segments[1:] if s.get("pts_reset"))
+        interior_still = any(s.get("vobu_count", 0) == 1 for s in segments[:-1])
+        return pts_resets >= 3 or interior_still
+    return False
+
+
 def _transcode_segmented_vob(segments, output_mkv, crf=18, preset="slow", sar=None, rate="30000/1001",
-                             audio_ids=None):
+                             audio_ids=None, tune=None, is_menu=True):
     """
     Transcodes a menu or multi-segment VOB where individual VOB_IDs may be
     still-frame menus (1 I-frame held for N seconds) or have discontinuous PTS.
@@ -481,6 +510,8 @@ def _transcode_segmented_vob(segments, output_mkv, crf=18, preset="slow", sar=No
     nothing skips in the middle of a track: each later segment's sound would
     come out late.
     """
+    keyint_params = "keyint=15:min-keyint=1:open-gop=0:scenecut=0" if is_menu else "keyint=30:min-keyint=1:open-gop=0:scenecut=0"
+    tune_args = ["-tune", tune] if tune else []
     with tempfile.TemporaryDirectory(prefix="tinydvd_seg_") as tmpdir:
         seg_mkvs = []
         for idx, seg in enumerate(segments):
@@ -488,55 +519,63 @@ def _transcode_segmented_vob(segments, output_mkv, crf=18, preset="slow", sar=No
             seg_vob = os.path.join(tmpdir, f"seg_{idx:03d}.vob")
             seg_mkv = os.path.join(tmpdir, f"seg_{idx:03d}.mkv")
 
-            with open(seg["vob_path"], "rb") as fin, open(seg_vob, "wb") as fout:
-                fin.seek(seg["start_byte"])
-                remaining = seg["end_byte"] - seg["start_byte"]
-                while remaining > 0:
-                    chunk = fin.read(min(1024 * 1024, remaining))
-                    if not chunk:
-                        break
-                    fout.write(chunk)
-                    remaining -= len(chunk)
+            chunks = seg.get("chunks") or [(seg["vob_path"], seg["start_byte"], seg["end_byte"])]
+            with open(seg_vob, "wb") as fout:
+                for chunk_path, chunk_start, chunk_end in chunks:
+                    with open(chunk_path, "rb") as fin:
+                        fin.seek(chunk_start)
+                        remaining = chunk_end - chunk_start
+                        while remaining > 0:
+                            chunk = fin.read(min(1024 * 1024, remaining))
+                            if not chunk:
+                                break
+                            fout.write(chunk)
+                            remaining -= len(chunk)
 
-            vf = f"{DEINTERLACE_MENU},tpad=stop_mode=clone:stop_duration={dur:.6f},fps={rate},trim=duration={dur:.6f},setpts=PTS-STARTPTS"
-            if sar:
-                vf += f",setsar={sar.replace(':', '/')}"
-            seg_ids = present_audio_ids(seg_vob, "mpeg") if seg["audio_sectors"] > 0 else []
-            wanted = list(audio_ids) if audio_ids else [seg_ids[0] if seg_ids else None]
-            # The video filter (setpts=PTS-STARTPTS) starts the video at 0. Move
-            # the audio back by the same amount, so the two stay in sync, then
-            # pad or trim it to start at 0 too
-            shift = video_start_offset(seg_vob)
-            audio_filter = (f"asetpts=PTS-{shift:.6f}/TB,aresample=async=1:first_pts=0,"
-                            f"apad=whole_dur={dur:.6f}")
-            extra_input = []
-            audio_args = ["-map", "0:v:0"]
-            for k, sid in enumerate(wanted):
-                if sid is not None and sid in seg_ids:
-                    # The segment's own stream, padded out to its full duration
-                    audio_args += ["-map", f"0:i:{sid:#x}", f"-filter:a:{k}", audio_filter]
-                else:
-                    # Not in this segment: silence, so every segment has the
-                    # same tracks to concatenate
-                    extra_input += ["-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo"]
-                    audio_args += ["-map", f"{len(extra_input) // 4}:a:0"]
-            audio_args += ["-t", f"{dur:.6f}"]
-            cmd = [
-                "ffmpeg", "-nostdin", "-y", "-hide_banner", "-loglevel", "error",
-                "-probesize", "50M", "-analyzeduration", "50M",
-                "-f", "mpeg", "-i", seg_vob,
-                *extra_input,
-                "-vf", vf,
-                *audio_args,
-                "-c:v", "libx264", "-crf", str(crf), "-preset", preset,
-                "-x264-params", "keyint=15:min-keyint=1:open-gop=0:scenecut=0",
-                "-c:a", "pcm_f32le", "-ac", "2", "-ar", "48000",
-                seg_mkv
-            ]
+            try:
+                vf = f"{DEINTERLACE_MENU},tpad=stop_mode=clone:stop_duration={dur:.6f},fps={rate},trim=duration={dur:.6f},setpts=PTS-STARTPTS"
+                if sar:
+                    vf += f",setsar={sar.replace(':', '/')}"
+                seg_ids = present_audio_ids(seg_vob, "mpeg") if seg["audio_sectors"] > 0 else []
+                wanted = list(audio_ids) if audio_ids else [seg_ids[0] if seg_ids else None]
+                # The video filter (setpts=PTS-STARTPTS) starts the video at 0. Move
+                # the audio back by the same amount, so the two stay in sync, then
+                # pad or trim it to start at 0 too
+                shift = video_start_offset(seg_vob)
+                audio_filter = (f"asetpts=PTS-{shift:.6f}/TB,aresample=async=1:first_pts=0,"
+                                f"apad=whole_dur={dur:.6f}")
+                extra_input = []
+                audio_args = ["-map", "0:v:0"]
+                for k, sid in enumerate(wanted):
+                    if sid is not None and sid in seg_ids:
+                        # The segment's own stream, padded out to its full duration
+                        audio_args += ["-map", f"0:i:{sid:#x}", f"-filter:a:{k}", audio_filter]
+                    else:
+                        # Not in this segment: silence, so every segment has the
+                        # same tracks to concatenate
+                        extra_input += ["-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo"]
+                        audio_args += ["-map", f"{len(extra_input) // 4}:a:0"]
+                audio_args += ["-t", f"{dur:.6f}"]
+                cmd = [
+                    "ffmpeg", "-nostdin", "-y", "-hide_banner", "-loglevel", "error",
+                    "-probesize", "50M", "-analyzeduration", "50M",
+                    "-f", "mpeg", "-i", seg_vob,
+                    *extra_input,
+                    "-vf", vf,
+                    *audio_args,
+                    "-c:v", "libx264", "-crf", str(crf), "-preset", preset,
+                    *tune_args,
+                    "-x264-params", keyint_params,
+                    "-c:a", "pcm_f32le", "-ac", "2", "-ar", "48000",
+                    seg_mkv
+                ]
 
-            res = subprocess.run(cmd)
-            if res.returncode != 0:
-                raise RuntimeError(f"FFmpeg segment transcode failed for segment {idx} (VOB_ID {seg['vob_id']})")
+                res = subprocess.run(cmd)
+                if res.returncode != 0:
+                    raise RuntimeError(f"FFmpeg segment transcode failed for segment {idx} (VOB_ID {seg['vob_id']})")
+            finally:
+                if os.path.exists(seg_vob):
+                    os.remove(seg_vob)
             seg_mkvs.append((seg_mkv, dur))
 
         joined = os.path.join(tmpdir, "joined.mkv")
@@ -581,20 +620,18 @@ def transcode_video(vob_paths, qpfile_path, output_mkv, keyframe_times=None, crf
     - Uses byte-level concat: protocol for multi-file title VOBs (VTS_xx_1..N.VOB)
       to preserve continuous MPEG-PS timestamps without the 26-hour -f concat bug.
     """
-    if segments and len(vob_paths) == 1 and (
-        is_menu or os.path.getsize(vob_paths[0]) < 5 * 1024 * 1024
-    ):
-        if audio_ids is None:
-            audio_ids = sorted(present_audio_ids(vob_paths[0]))
-        print(f"[ffmpeg] Encoding {len(segments)} VOB_ID segment(s) with still-frame/menu timeline preservation -> {os.path.basename(output_mkv)}")
-        _transcode_segmented_vob(segments, output_mkv, crf=crf, preset=preset, sar=sar, rate=rate,
-                                 audio_ids=audio_ids)
-        return
-
     if len(vob_paths) == 1:
         input_spec = os.path.abspath(vob_paths[0])
     else:
         input_spec = "concat:" + "|".join(os.path.abspath(p) for p in vob_paths)
+
+    if needs_segmented_transcode(vob_paths, segments, is_menu):
+        if audio_ids is None:
+            audio_ids = sorted(present_audio_ids(input_spec))
+        print(f"[ffmpeg] Encoding {len(segments)} VOB_ID segment(s) with still-frame/menu timeline preservation -> {os.path.basename(output_mkv)}")
+        _transcode_segmented_vob(segments, output_mkv, crf=crf, preset=preset, sar=sar, rate=rate,
+                                 audio_ids=audio_ids, tune=None if is_menu else tune, is_menu=is_menu)
+        return
 
     keyframe_args = []
     if keyframe_times:

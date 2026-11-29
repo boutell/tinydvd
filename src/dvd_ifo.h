@@ -80,6 +80,7 @@ typedef struct {
 typedef struct {
     uint8_t                nr_of_programs;
     uint8_t                nr_of_cells;
+    uint32_t               prohibited_ops;
     uint32_t               subp_control[32];
     uint16_t               next_pgc_nr;
     uint16_t               prev_pgc_nr;
@@ -165,6 +166,7 @@ typedef struct {
 } dvd_hli_t;
 
 typedef struct {
+    uint32_t  vobu_uop_ctl;
     dvd_hli_t hli;
 } dvd_pci_t;
 

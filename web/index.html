@@ -1501,22 +1501,8 @@
       switch (e.key) {
         case 'ArrowUp': e.preventDefault(); sendWS({ type: 'key', key: 'up' }); break;
         case 'ArrowDown': e.preventDefault(); sendWS({ type: 'key', key: 'down' }); break;
-        case 'ArrowLeft':
-          if (activeButtons.length > 0) {
-            e.preventDefault(); sendWS({ type: 'key', key: 'left' });
-          } else {
-            video.currentTime = Math.max(0, video.currentTime - 10);
-            sendWS({ type: 'time_update', pts: video.currentTime });
-          }
-          break;
-        case 'ArrowRight':
-          if (activeButtons.length > 0) {
-            e.preventDefault(); sendWS({ type: 'key', key: 'right' });
-          } else {
-            video.currentTime = Math.min(video.duration || 99999, video.currentTime + 10);
-            sendWS({ type: 'time_update', pts: video.currentTime });
-          }
-          break;
+        case 'ArrowLeft': e.preventDefault(); sendWS({ type: 'key', key: 'left' }); break;
+        case 'ArrowRight': e.preventDefault(); sendWS({ type: 'key', key: 'right' }); break;
         case 'Enter': e.preventDefault(); sendWS({ type: 'key', key: 'activate' }); break;
         case ' ':
           e.preventDefault();

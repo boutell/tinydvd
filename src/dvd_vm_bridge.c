@@ -122,6 +122,9 @@ struct dvd_vm_bridge {
 
     /* Active NV_PCK highlight state */
     bool         has_active_hli;
+    bool         hli_activated;
+    bool         domain_has_bov;
+    uint32_t     current_vobu_uop;
     dvd_hli_t    active_hli;
 
     /* Web streaming & event callback */
@@ -144,6 +147,7 @@ struct dvd_vm_bridge {
 };
 
 static void emit_highlight_event(dvd_vm_bridge_t *b);
+static void emit_state_event(dvd_vm_bridge_t *b, int cell_nr);
 static void refresh_escape_available(dvd_vm_bridge_t *b);
 
 /* TINYDVD_TRACE=1 logs navigation to stderr: every PGC entered and every
@@ -275,21 +279,29 @@ static void apply_pgc_clut_and_streams(dvd_vm_bridge_t *b, dvd_pgc_t *pgc) {
         spu_compositor_set_clut(b->spu, clut);
 
         /* In menus, always listen to substream 0x20 (Group 1 Widescreen).
-         * In title domain, enable SPU substream only if SPRM[2] bit 6 (0x40) is set. */
+         * In title domain, enable full subtitles when SPRM[2] bit 6 (0x40) is set;
+         * when subtitles are off, still decode forced-start (FSTA_DSP) subpictures
+         * on track 0/selected track so Buttons Over Video prompts render. */
         if (b->domain == DVD_DOMAIN_VTSM || b->domain == DVD_DOMAIN_VMGM) {
+            spu_compositor_set_forced_only(b->spu, false);
             spu_compositor_set_active_stream(b->spu, 0x20);
         } else {
-            if (b->sprm[2] & 0x0040) {
-                int track = b->sprm[2] & 0x1F;
-                uint8_t sid = (uint8_t)(0x20 + track);
-                if (pgc->subp_control[track] & 0x80000000U) {
-                    uint8_t wide_id = (uint8_t)((pgc->subp_control[track] >> 16) & 0x1F);
-                    sid = (uint8_t)(0x20 + wide_id);
-                }
-                spu_compositor_set_active_stream(b->spu, sid);
+            int track = b->sprm[2] & 0x1F;
+            bool sub_on = (b->sprm[2] & 0x0040) != 0;
+            uint8_t sid = 0x00;
+            if (pgc->subp_control[track] & 0x80000000U) {
+                uint8_t wide_id = (uint8_t)((pgc->subp_control[track] >> 16) & 0x1F);
+                sid = (uint8_t)(0x20 + wide_id);
+            } else if (sub_on) {
+                sid = (uint8_t)(0x20 + track);
             } else {
-                spu_compositor_set_active_stream(b->spu, 0x00);
+                dvd_ifo_t *vtsi = get_vtsi(b, b->vts_nr);
+                if (vtsi && vtsi->vtsi_mat && track < vtsi->vtsi_mat->nr_of_vts_subp_streams) {
+                    sid = (uint8_t)(0x20 + track);
+                }
             }
+            spu_compositor_set_forced_only(b->spu, !sub_on);
+            spu_compositor_set_active_stream(b->spu, sid);
         }
     }
     if (b->player && b->domain == DVD_DOMAIN_VTSTT) {
@@ -475,12 +487,13 @@ static void vm_save_resume_state(dvd_vm_bridge_t *b, int rsm_cell) {
 
 static vm_link_result_t vm_exec_link_sub(dvd_vm_bridge_t *b, uint8_t link_sub, const uint8_t *bytes) {
     uint16_t word3 = read_be16(bytes + 6);
+    uint8_t sub_op = link_sub & 0x1F;
     uint8_t button = (uint8_t)((word3 >> 10) & 0x3F);
-    if (button > 0) {
+    if (sub_op != 0x04 && button > 0) {
         b->sprm[8] = (uint16_t)(button << 10);
     }
 
-    switch (link_sub & 0x1F) {
+    switch (sub_op) {
         case 0x00: return VM_LINK_NONE;
         case 0x01: { /* LinkSIns (LinkNoLink, LinkTopC, LinkNextC, etc.) */
             uint8_t sub_code = bytes[7] & 0x1F;
@@ -844,6 +857,7 @@ static void ensure_domain_indexed(dvd_vm_bridge_t *b) {
     close_domain_files(b);
     b->indexed_domain = b->domain;
     b->indexed_vts = b->vts_nr;
+    b->domain_has_bov = false;
 
     /* 1. Locate .mvob (or .VOB) files for this domain */
     if (b->domain == DVD_DOMAIN_VMGM) {
@@ -901,6 +915,9 @@ static void ensure_domain_indexed(dvd_vm_bridge_t *b) {
                 cur_entry = &b->vobu_index[b->vobu_count++];
                 memset(cur_entry, 0, sizeof(*cur_entry));
                 cur_entry->orig_lbn = read_be32(sector + 45);
+                if (b->domain == DVD_DOMAIN_VTSTT && (read_be16(sector + 45 + 0x60) & 0x0003U) != 0) {
+                    b->domain_has_bov = true;
+                }
                 if (sector[1024] == 0x00 && sector[1025] == 0x00 && sector[1026] == 0x01 && sector[1027] == 0xBF && sector[1030] == 0x01) {
                     cur_entry->orig_ea = read_be32(sector + 1039);
                     cur_entry->vob_id  = read_be16(sector + 1055);
@@ -1018,14 +1035,14 @@ static bool vm_enter_pgc_impl(dvd_vm_bridge_t *b, dvd_domain_t dom, int vts_nr, 
     b->user_paused = false;
     b->sprm[6] = (uint16_t)pgc_nr;
     b->has_active_hli = false;
+    b->hli_activated = false;
+    b->current_vobu_uop = 0;
 
     if (b->spu) {
         spu_compositor_clear(b->spu);
     }
     emit_highlight_event(b);
-    if (b->player) {
-        player_adapter_on_state(b->player, b->domain, b->vts_nr, b->pgc_nr, b->cell_nr, b->sprm[7]);
-    }
+    emit_state_event(b, b->cell_nr);
 
     /* Execute PGC Pre-commands on PGC entry before indexing/loading the video */
     if (pgc->command_tbl && pgc->command_tbl->nr_of_pre > 0) {
@@ -1074,14 +1091,32 @@ static int get_selected_button_1based(dvd_vm_bridge_t *b) {
     return btn;
 }
 
+static void emit_state_event(dvd_vm_bridge_t *b, int cell_nr) {
+    if (!b) return;
+    if (b->player) {
+        player_adapter_on_state(b->player, b->domain, b->vts_nr, b->pgc_nr, cell_nr, b->sprm[7]);
+    }
+    if (b->event_cb) {
+        dvd_vm_event_t ev;
+        memset(&ev, 0, sizeof(ev));
+        ev.type = DVD_VM_EVENT_STATE;
+        ev.domain = b->domain;
+        ev.vts_nr = b->vts_nr;
+        ev.pgc_nr = b->pgc_nr;
+        ev.cell_nr = cell_nr;
+        ev.chapter_nr = b->sprm[7];
+        b->event_cb(b->event_user_data, &ev);
+    }
+}
+
 static void emit_highlight_event(dvd_vm_bridge_t *b) {
     if (!b) return;
     dvd_vm_highlight_info_t hl;
     memset(&hl, 0, sizeof(hl));
     hl.frame_w = 720;
     hl.frame_h = domain_frame_height(b);
-    hl.active_button = (b->domain != DVD_DOMAIN_VTSTT && b->has_active_hli && b->active_hli.hl_gi.btn_ns > 0) ? get_selected_button_1based(b) : 0;
-    if (b->domain != DVD_DOMAIN_VTSTT && b->has_active_hli && b->active_hli.hl_gi.btn_ns > 0) {
+    hl.active_button = (b->has_active_hli && b->active_hli.hl_gi.btn_ns > 0) ? get_selected_button_1based(b) : 0;
+    if (b->has_active_hli && b->active_hli.hl_gi.btn_ns > 0) {
         hl.button_count = b->active_hli.hl_gi.btn_ns;
         if (hl.button_count > 36) hl.button_count = 36;
         for (int i = 0; i < hl.button_count; i++) {
@@ -1139,7 +1174,7 @@ static void vm_osd_message(dvd_vm_bridge_t *b, const char *msg) {
 
 static void refresh_button_highlight_on_spu(dvd_vm_bridge_t *b, bool action_palette) {
     if (!b) return;
-    if (b->domain == DVD_DOMAIN_VTSTT || !b->has_active_hli || b->active_hli.hl_gi.btn_ns == 0) {
+    if (!b->has_active_hli || b->active_hli.hl_gi.btn_ns == 0) {
         if (b->spu) spu_compositor_clear_highlight(b->spu);
         emit_highlight_event(b);
         return;
@@ -1503,6 +1538,14 @@ static bool jump_from_vtstt_to_root_menu(dvd_vm_bridge_t *b) {
     return true;
 }
 
+static bool arrow_seek_blocked(const dvd_vm_bridge_t *b) {
+    if (!b || b->domain != DVD_DOMAIN_VTSTT || b->domain_has_bov) {
+        return true;
+    }
+    uint32_t uops = (b->current_pgc ? b->current_pgc->prohibited_ops : 0U) | b->current_vobu_uop;
+    return (uops & 0x00000321U) != 0;
+}
+
 /* Returns true if a button command or timeline seek changed PGC/Cell/Domain/VOBU */
 static bool process_pending_user_action(dvd_vm_bridge_t *b) {
     pthread_mutex_lock(&b->lock);
@@ -1595,71 +1638,75 @@ static bool process_pending_user_action(dvd_vm_bridge_t *b) {
     }
 
     if (!b->has_active_hli || b->active_hli.hl_gi.btn_ns == 0) {
-        /* When playing a clip/movie with no interactive menu buttons active,
-         * Arrow keys seek along the clip timeline (-10s/+10s, -60s/+60s)! */
-        if (act == ACT_LEFT)  return vm_seek_timeline(b, true, -10, 0.0, -1);
-        if (act == ACT_RIGHT) return vm_seek_timeline(b, true, +10, 0.0, -1);
-        if (act == ACT_DOWN)  return vm_seek_timeline(b, true, -60, 0.0, -1);
-        if (act == ACT_UP)    return vm_seek_timeline(b, true, +60, 0.0, -1);
+        /* When playing a normal movie with no interactive menu buttons or BOV,
+         * Arrow keys seek along the clip timeline (-10s/+10s, -60s/+60s) unless prohibited. */
+        if (!arrow_seek_blocked(b)) {
+            if (act == ACT_LEFT)  return vm_seek_timeline(b, true, -10, 0.0, -1);
+            if (act == ACT_RIGHT) return vm_seek_timeline(b, true, +10, 0.0, -1);
+            if (act == ACT_DOWN)  return vm_seek_timeline(b, true, -60, 0.0, -1);
+            if (act == ACT_UP)    return vm_seek_timeline(b, true, +60, 0.0, -1);
+        }
         return false;
     }
 
     int cur_btn = get_selected_button_1based(b);
     const dvd_btni_t *bt = &b->active_hli.btnit[cur_btn - 1];
-    int next_btn = cur_btn;
-    bool trigger_activate = false;
-
     int n_btns = b->active_hli.hl_gi.btn_ns;
-    switch (act) {
-        case ACT_UP:
-            if (bt->up >= 1 && bt->up <= n_btns && bt->up != cur_btn) next_btn = bt->up;
-            else if (bt->left >= 1 && bt->left <= n_btns) next_btn = bt->left;
-            break;
-        case ACT_DOWN:
-            if (bt->down >= 1 && bt->down <= n_btns && bt->down != cur_btn) next_btn = bt->down;
-            else if (bt->right >= 1 && bt->right <= n_btns) next_btn = bt->right;
-            break;
-        case ACT_LEFT:
-            if (bt->left >= 1 && bt->left <= n_btns && bt->left != cur_btn) next_btn = bt->left;
-            else if (bt->up >= 1 && bt->up <= n_btns) next_btn = bt->up;
-            break;
-        case ACT_RIGHT:
-            if (bt->right >= 1 && bt->right <= n_btns && bt->right != cur_btn) next_btn = bt->right;
-            else if (bt->down >= 1 && bt->down <= n_btns) next_btn = bt->down;
-            break;
-        case ACT_ACTIVATE:
-            trigger_activate = true;
-            break;
-        case ACT_MOUSE_MOVE:
-        case ACT_MOUSE_CLICK: {
-            for (int i = 0; i < b->active_hli.hl_gi.btn_ns && i < 36; i++) {
-                const dvd_btni_t *cand = &b->active_hli.btnit[i];
-                if (ax >= (int)cand->x_start && ax <= (int)cand->x_end &&
-                    ay >= (int)cand->y_start && ay <= (int)cand->y_end) {
-                    next_btn = i + 1;
-                    if (act == ACT_MOUSE_CLICK) {
-                        trigger_activate = true;
-                    }
-                    break;
+    bool trigger_activate = false;
+    bool is_dir_key = (act == ACT_UP || act == ACT_DOWN || act == ACT_LEFT || act == ACT_RIGHT);
+
+    if (is_dir_key) {
+        int target = 0;
+        if (act == ACT_UP)         target = bt->up;
+        else if (act == ACT_DOWN)  target = bt->down;
+        else if (act == ACT_LEFT)  target = bt->left;
+        else if (act == ACT_RIGHT) target = bt->right;
+
+        if (target >= 1 && target <= n_btns) {
+            if (target != cur_btn) {
+                b->sprm[8] = (uint16_t)(target << 10);
+                bt = &b->active_hli.btnit[target - 1];
+                b->hli_activated = false;
+                refresh_button_highlight_on_spu(b, false);
+            }
+            if (bt->auto_action_mode) {
+                trigger_activate = true;
+            }
+        }
+    } else if (act == ACT_ACTIVATE) {
+        trigger_activate = true;
+    } else if (act == ACT_MOUSE_MOVE || act == ACT_MOUSE_CLICK) {
+        int matched = 0;
+        int best_area = 0;
+        for (int i = 0; i < n_btns && i < 36; i++) {
+            const dvd_btni_t *cand = &b->active_hli.btnit[i];
+            if (ax >= (int)cand->x_start && ax <= (int)cand->x_end &&
+                ay >= (int)cand->y_start && ay <= (int)cand->y_end) {
+                int w = (int)cand->x_end - (int)cand->x_start + 1;
+                int h = (int)cand->y_end - (int)cand->y_start + 1;
+                int area = w * h;
+                if (matched == 0 || area < best_area) {
+                    matched = i + 1;
+                    best_area = area;
                 }
             }
-            break;
         }
-        default:
-            break;
-    }
-
-    if (next_btn != cur_btn) {
-        b->sprm[8] = (uint16_t)(next_btn << 10);
-        bt = &b->active_hli.btnit[next_btn - 1];
-        refresh_button_highlight_on_spu(b, false);
-        if (bt->auto_action_mode) {
-            trigger_activate = true;
+        if (matched > 0) {
+            if (matched != cur_btn) {
+                b->sprm[8] = (uint16_t)(matched << 10);
+                bt = &b->active_hli.btnit[matched - 1];
+                b->hli_activated = false;
+                refresh_button_highlight_on_spu(b, false);
+            }
+            if (act == ACT_MOUSE_CLICK) {
+                trigger_activate = true;
+            }
         }
     }
 
     if (trigger_activate) {
         b->resolving_root_menu = false;
+        b->hli_activated = true;
         refresh_button_highlight_on_spu(b, true);
         vm_link_result_t res = vm_eval_cmd(b, &bt->cmd, NULL, NULL);
         if (res != VM_LINK_NONE) {
@@ -1699,9 +1746,11 @@ static bool play_vobu_entry(dvd_vm_bridge_t *b, const mvob_vobu_entry_t *entry, 
             /* First sector of VOBU is NV_PCK: parse clean-room PCI/HLI highlight info */
             dvd_pci_t pci;
             if (dvd_nav_read_pci(&pci, sector + 45, DVD_SECTOR_SIZE - 45)) {
-                if (pci.hli.hl_gi.hli_ss == 1) {
+                b->current_vobu_uop = pci.vobu_uop_ctl;
+                if (pci.hli.hl_gi.hli_ss == 1 || pci.hli.hl_gi.hli_ss == 3) {
                     b->active_hli = pci.hli;
                     b->has_active_hli = (pci.hli.hl_gi.btn_ns > 0);
+                    b->hli_activated = false;
                     if (pci.hli.hl_gi.fosl_btnn > 0) {
                         b->sprm[8] = (uint16_t)(pci.hli.hl_gi.fosl_btnn << 10);
                     }
@@ -1709,9 +1758,11 @@ static bool play_vobu_entry(dvd_vm_bridge_t *b, const mvob_vobu_entry_t *entry, 
                     if (!b->has_active_hli && pci.hli.hl_gi.btn_ns > 0) {
                         b->active_hli = pci.hli;
                         b->has_active_hli = true;
+                        b->hli_activated = false;
                     }
                 } else if (pci.hli.hl_gi.hli_ss == 0) {
                     b->has_active_hli = false;
+                    b->hli_activated = false;
                     if (b->spu) spu_compositor_clear_highlight(b->spu);
                     emit_highlight_event(b);
                 }
@@ -1731,7 +1782,7 @@ static bool play_vobu_entry(dvd_vm_bridge_t *b, const mvob_vobu_entry_t *entry, 
             b->effective_root_pgc_nr = b->pgc_nr;
             refresh_escape_available(b);
         }
-        refresh_button_highlight_on_spu(b, false);
+        refresh_button_highlight_on_spu(b, b->hli_activated);
     }
 
     if (is_static_still_cell) {
@@ -1851,9 +1902,10 @@ static bool play_vobu_entry(dvd_vm_bridge_t *b, const mvob_vobu_entry_t *entry, 
              * does not run ahead of the picture. On a slow connection loading can
              * take a long time, so the hold lasts as long as the backend reports
              * progress, and gives up only after a stretch with none, or at once if
-             * the backend can't load the file. Menus with buttons keep their own
-             * timing because they are driven by user input. */
-            if (!b->has_active_hli) {
+             * the backend can't load the file. Menu domains keep their own
+             * timing because they are driven by user input, whereas BOV in VTSTT
+             * still stays synchronized with the video clock. */
+            if (!b->has_active_hli || b->domain == DVD_DOMAIN_VTSTT) {
                 bool not_ready = !player_adapter_is_ready(b->player);
                 bool paused = player_adapter_is_paused(b->player);
                 if (not_ready && hold_start == 0) hold_start = now;
@@ -1888,7 +1940,9 @@ static bool play_vobu_entry(dvd_vm_bridge_t *b, const mvob_vobu_entry_t *entry, 
             /* Wall clock elapsed: advance unless the player is lagging well behind
              * (stalled stream), in which case give it a bounded grace period */
             if (elapsed_wall >= target_dur) {
-                bool lagging = cur_pts + PLAYER_LAG_TOLERANCE_NANOS < vobu_end_pts;
+                uint64_t lag_tol = (b->domain == DVD_DOMAIN_VTSTT && b->has_active_hli)
+                                   ? 150000000ULL : PLAYER_LAG_TOLERANCE_NANOS;
+                bool lagging = cur_pts + lag_tol < vobu_end_pts;
                 if (!lagging || elapsed_wall >= target_dur + PLAYER_LAG_GRACE_NANOS) {
                     break;
                 }
@@ -2016,9 +2070,7 @@ static void *vm_thread_func(void *arg) {
                 }
             }
         }
-        if (b->player) {
-            player_adapter_on_state(b->player, b->domain, b->vts_nr, b->pgc_nr, cur_cell_nr, b->sprm[7]);
-        }
+        emit_state_event(b, cur_cell_nr);
 
         /* Count how many VOBUs belong to this Cell */
         size_t cell_vobu_count = 0;

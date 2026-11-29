@@ -84,6 +84,8 @@ struct spu_compositor {
     size_t accum_capacity;
     size_t expected_packet_len;
     uint8_t active_substream_id;
+    bool forced_only;
+    bool has_spu_bitmap;
 
     /* Highlight */
     spu_highlight_t highlight;
@@ -156,8 +158,21 @@ void spu_compositor_set_active_stream(spu_compositor_t *spu, uint8_t substream_i
         spu->expire_monotonic_ns = 0;
         if (substream_id == 0x00) {
             memset(spu->pixel_buf, 0, sizeof(spu->pixel_buf));
+            spu->has_spu_bitmap = false;
             spu_compositor_update(spu);
         }
+    }
+}
+
+void spu_compositor_set_forced_only(spu_compositor_t *spu, bool forced_only) {
+    if (!spu) return;
+    bool switching_to_forced = (!spu->forced_only && forced_only);
+    spu->forced_only = forced_only;
+    if (switching_to_forced) {
+        memset(spu->pixel_buf, 0, sizeof(spu->pixel_buf));
+        spu->has_spu_bitmap = false;
+        spu->expire_monotonic_ns = 0;
+        spu_compositor_update(spu);
     }
 }
 
@@ -167,6 +182,7 @@ void spu_compositor_clear(spu_compositor_t *spu) {
     spu->accum_size = 0;
     spu->expected_packet_len = 0;
     spu->expire_monotonic_ns = 0;
+    spu->has_spu_bitmap = false;
     spu->highlight.active = false;
     spu_compositor_update(spu);
 }
@@ -249,6 +265,53 @@ static void decode_rle_field(spu_compositor_t *spu, const uint8_t *data, size_t 
     }
 }
 
+static size_t dcsq_cmd_advance(uint8_t cmd, const uint8_t *data, size_t cmd_ptr, size_t total_size) {
+    switch (cmd) {
+        case 0x00:
+        case 0x01:
+        case 0x02:
+            return cmd_ptr;
+        case 0x03:
+        case 0x04:
+            return (cmd_ptr + 2 <= total_size) ? (cmd_ptr + 2) : cmd_ptr;
+        case 0x05:
+            return (cmd_ptr + 6 <= total_size) ? (cmd_ptr + 6) : cmd_ptr;
+        case 0x06:
+            return (cmd_ptr + 4 <= total_size) ? (cmd_ptr + 4) : cmd_ptr;
+        case 0x07:
+            if (cmd_ptr + 2 <= total_size) {
+                uint16_t bytes = ((uint16_t)data[cmd_ptr] << 8) | data[cmd_ptr + 1];
+                return cmd_ptr + 2 + bytes;
+            }
+            return cmd_ptr;
+        default:
+            return total_size;
+    }
+}
+
+static bool dcsq_has_forced_start(const uint8_t *data, size_t total_size, size_t dcsq_offset) {
+    size_t curr = dcsq_offset;
+    while (curr + 4 <= total_size) {
+        uint16_t next_dcsq = ((uint16_t)data[curr + 2] << 8) | data[curr + 3];
+        size_t cmd_ptr = curr + 4;
+        while (cmd_ptr < total_size) {
+            uint8_t cmd = data[cmd_ptr++];
+            if (cmd == 0xFF) {
+                break;
+            }
+            if (cmd == 0x00) { /* FSTA_DSP */
+                return true;
+            }
+            cmd_ptr = dcsq_cmd_advance(cmd, data, cmd_ptr, total_size);
+        }
+        if (next_dcsq <= curr || next_dcsq >= total_size) {
+            break;
+        }
+        curr = next_dcsq;
+    }
+    return false;
+}
+
 static void parse_dcsq(spu_compositor_t *spu, const uint8_t *data, size_t total_size, size_t dcsq_offset) {
     size_t curr = dcsq_offset;
     while (curr + 4 <= total_size) {
@@ -278,59 +341,39 @@ static void parse_dcsq(spu_compositor_t *spu, const uint8_t *data, size_t total_
                     }
                     break;
                 case 0x03: /* SET_COLOR */
-                    if (cmd_ptr + 2 <= total_size) {
-                        if (!is_delayed) {
-                            spu->color_idx[3] = (data[cmd_ptr] >> 4) & 0xF;
-                            spu->color_idx[2] = data[cmd_ptr] & 0xF;
-                            spu->color_idx[1] = (data[cmd_ptr + 1] >> 4) & 0xF;
-                            spu->color_idx[0] = data[cmd_ptr + 1] & 0xF;
-                        }
-                        cmd_ptr += 2;
+                    if (cmd_ptr + 2 <= total_size && !is_delayed) {
+                        spu->color_idx[3] = (data[cmd_ptr] >> 4) & 0xF;
+                        spu->color_idx[2] = data[cmd_ptr] & 0xF;
+                        spu->color_idx[1] = (data[cmd_ptr + 1] >> 4) & 0xF;
+                        spu->color_idx[0] = data[cmd_ptr + 1] & 0xF;
                     }
                     break;
                 case 0x04: /* SET_CONTR */
-                    if (cmd_ptr + 2 <= total_size) {
-                        if (!is_delayed) {
-                            spu->contrast[3] = (data[cmd_ptr] >> 4) & 0xF;
-                            spu->contrast[2] = data[cmd_ptr] & 0xF;
-                            spu->contrast[1] = (data[cmd_ptr + 1] >> 4) & 0xF;
-                            spu->contrast[0] = data[cmd_ptr + 1] & 0xF;
-                        }
-                        cmd_ptr += 2;
+                    if (cmd_ptr + 2 <= total_size && !is_delayed) {
+                        spu->contrast[3] = (data[cmd_ptr] >> 4) & 0xF;
+                        spu->contrast[2] = data[cmd_ptr] & 0xF;
+                        spu->contrast[1] = (data[cmd_ptr + 1] >> 4) & 0xF;
+                        spu->contrast[0] = data[cmd_ptr + 1] & 0xF;
                     }
                     break;
                 case 0x05: /* SET_DAREA */
-                    if (cmd_ptr + 6 <= total_size) {
-                        if (!is_delayed) {
-                            spu->start_col = ((data[cmd_ptr] << 4) | (data[cmd_ptr + 1] >> 4)) & 0xFFF;
-                            spu->end_col   = (((data[cmd_ptr + 1] & 0x0F) << 8) | data[cmd_ptr + 2]) & 0xFFF;
-                            spu->start_row = ((data[cmd_ptr + 3] << 4) | (data[cmd_ptr + 4] >> 4)) & 0xFFF;
-                            spu->end_row   = (((data[cmd_ptr + 4] & 0x0F) << 8) | data[cmd_ptr + 5]) & 0xFFF;
-                        }
-                        cmd_ptr += 6;
+                    if (cmd_ptr + 6 <= total_size && !is_delayed) {
+                        spu->start_col = ((data[cmd_ptr] << 4) | (data[cmd_ptr + 1] >> 4)) & 0xFFF;
+                        spu->end_col   = (((data[cmd_ptr + 1] & 0x0F) << 8) | data[cmd_ptr + 2]) & 0xFFF;
+                        spu->start_row = ((data[cmd_ptr + 3] << 4) | (data[cmd_ptr + 4] >> 4)) & 0xFFF;
+                        spu->end_row   = (((data[cmd_ptr + 4] & 0x0F) << 8) | data[cmd_ptr + 5]) & 0xFFF;
                     }
                     break;
                 case 0x06: /* SET_DSPXA */
-                    if (cmd_ptr + 4 <= total_size) {
-                        if (!is_delayed) {
-                            spu->top_field_offset = ((uint16_t)data[cmd_ptr] << 8) | data[cmd_ptr + 1];
-                            spu->btm_field_offset = ((uint16_t)data[cmd_ptr + 2] << 8) | data[cmd_ptr + 3];
-                        }
-                        cmd_ptr += 4;
-                    }
-                    break;
-                case 0x07: /* CHG_COLCON */
-                    /* Skip variable-length colcon table */
-                    if (cmd_ptr + 2 <= total_size) {
-                        uint16_t bytes = ((uint16_t)data[cmd_ptr] << 8) | data[cmd_ptr + 1];
-                        cmd_ptr += 2 + bytes;
+                    if (cmd_ptr + 4 <= total_size && !is_delayed) {
+                        spu->top_field_offset = ((uint16_t)data[cmd_ptr] << 8) | data[cmd_ptr + 1];
+                        spu->btm_field_offset = ((uint16_t)data[cmd_ptr + 2] << 8) | data[cmd_ptr + 3];
                     }
                     break;
                 default:
-                    /* Unknown command, end block */
-                    cmd_ptr = total_size;
                     break;
             }
+            cmd_ptr = dcsq_cmd_advance(cmd, data, cmd_ptr, total_size);
         }
 
         /* The last DCSQ points to itself. Only follow links that move forward,
@@ -351,6 +394,10 @@ void spu_compositor_feed_spu_data(spu_compositor_t *spu, const uint8_t *data, si
 
     if (total_size > len || data_offset >= total_size) return;
 
+    if (spu->forced_only && !dcsq_has_forced_start(data, total_size, data_offset)) {
+        return;
+    }
+
     memset(spu->pixel_buf, 0, sizeof(spu->pixel_buf));
     spu->expire_monotonic_ns = 0;
     spu->top_field_offset = 4;
@@ -366,6 +413,7 @@ void spu_compositor_feed_spu_data(spu_compositor_t *spu, const uint8_t *data, si
     decode_rle_field(spu, data, total_size, spu->btm_field_offset,
                      spu->start_row + 1, 2, spu->end_row, spu->start_col, spu->end_col);
 
+    spu->has_spu_bitmap = true;
     spu_compositor_update(spu);
 }
 
@@ -494,7 +542,7 @@ void spu_compositor_update(spu_compositor_t *spu) {
 
     /* Fallback: if no SPU bitmap pixels exist inside the active button rect
      * (e.g. unit test or DVD without SPU subpictures), draw a 2-pixel highlight border. */
-    if (hl_on && highlighted_spu_pixels == 0) {
+    if (hl_on && highlighted_spu_pixels == 0 && !spu->has_spu_bitmap) {
         int x1 = spu->highlight.sx;
         int y1 = spu->highlight.sy;
         int x2 = spu->highlight.ex;
@@ -547,6 +595,7 @@ void spu_compositor_render_gl(spu_compositor_t *spu, int win_w, int win_h, float
         if (spu_monotonic_nanos() >= spu->expire_monotonic_ns) {
             spu->display_on = false;
             spu->expire_monotonic_ns = 0;
+            spu->has_spu_bitmap = false;
             memset(spu->pixel_buf, 0, sizeof(spu->pixel_buf));
             spu_compositor_update(spu);
         }

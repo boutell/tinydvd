@@ -239,6 +239,7 @@ def main():
         print("Temporary rip deleted before packaging, other sources never: OK")
 
     test_audio_streams()
+    test_multi_vob_segmentation()
 
     print("\nAll Transcoder integration tests passed successfully!")
 
@@ -263,6 +264,93 @@ def test_audio_streams():
     assert transcoder.audio_track_ids([0x80, 0x81], [0x81, 0x80]) == [0x80, 0x81]
     assert transcoder.audio_track_ids(None, [0x82, 0x80]) == [0x80, 0x82]
     print("Audio tracks in DVD stream order: OK")
+
+
+def _ffprobe_duration(path):
+    out = subprocess.check_output(
+        ["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", path],
+        text=True, stdin=subprocess.DEVNULL
+    ).strip()
+    return float(out)
+
+
+def test_multi_vob_segmentation():
+    """Multi-VOB chunks, needs_segmented_transcode heuristics, and PTS-reset duration preservation."""
+    with tempfile.TemporaryDirectory() as d:
+        dummy_vob = os.path.join(d, "big.VOB")
+        with open(dummy_vob, "wb") as f:
+            f.truncate(6 * 1024 * 1024)
+        # Single segment >5MB or trailing-still 3-segment film stays on full-length title path
+        assert not transcoder.needs_segmented_transcode([dummy_vob], [{"vobu_count": 100, "pts_reset": False}], False)
+        dune_like = [
+            {"vobu_count": 16, "pts_reset": False},
+            {"vobu_count": 18000, "pts_reset": True},
+            {"vobu_count": 1, "pts_reset": False},
+        ]
+        assert not transcoder.needs_segmented_transcode([dummy_vob], dune_like, False)
+        # >=3 PTS resets or interior 1-VOBU still triggers segmented encode
+        interior_still = [
+            {"vobu_count": 20, "pts_reset": False},
+            {"vobu_count": 1, "pts_reset": True},
+            {"vobu_count": 20, "pts_reset": True},
+        ]
+        assert transcoder.needs_segmented_transcode([dummy_vob], interior_still, False)
+        many_resets = [{"vobu_count": 10, "pts_reset": i > 0} for i in range(4)]
+        assert transcoder.needs_segmented_transcode([dummy_vob], many_resets, False)
+
+        # Multi-file chunks tracking when a VOB_ID spans two VOB files without reset
+        v1 = os.path.join(d, "VTS_01_1.VOB")
+        v2 = os.path.join(d, "VTS_01_2.VOB")
+        with open(v1, "wb") as f:
+            f.write(build_nv_pck(25257, 70257, vob_id=1, c_id=1))
+            f.write(build_video_sector())
+        with open(v2, "wb") as f:
+            f.write(build_nv_pck(70257, 115257, vob_id=1, c_id=2))
+            f.write(build_video_sector())
+        vobus, _, segs = transcoder.scan_vts_vobus([v1, v2], fps=29.97, return_segments=True)
+        assert len(vobus) == 2 and len(segs) == 1
+        assert len(segs[0]["chunks"]) == 2
+        assert segs[0]["chunks"][0][0] == v1 and segs[0]["chunks"][1][0] == v2
+
+        # Real ffmpeg multi-segment encode with 4 PTS resets back to 0.281s:
+        # total MP4 duration must match ~4.0s instead of truncating at 1.0s
+        reset_vob = os.path.join(d, "reset_title.VOB")
+        parts = []
+        for idx in range(4):
+            mpg = os.path.join(d, f"part_{idx}.mpg")
+            subprocess.run([
+                "ffmpeg", "-v", "error", "-nostdin", "-y",
+                "-f", "lavfi", "-i", "color=c=blue:s=720x480:r=30000/1001:d=1.0",
+                "-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo",
+                "-t", "1.0", "-target", "ntsc-dvd", "-ac", "2", mpg
+            ], check=True)
+            with open(mpg, "rb") as f:
+                raw = bytearray(f.read())
+            nv_offs = [
+                off for off in range(0, len(raw) - 2047, 2048)
+                if transcoder.is_nv_pck(bytes(memoryview(raw)[off:off + 2048]))
+            ]
+            assert nv_offs, "ffmpeg ntsc-dvd emitted no NV_PCKs"
+            step_ptm = 90000 // len(nv_offs)
+            for k, off in enumerate(nv_offs):
+                s_ptm = 25257 + k * step_ptm
+                e_ptm = 25257 + (k + 1) * step_ptm
+                struct.pack_into(">II", raw, off + 57, s_ptm, e_ptm)
+                struct.pack_into(">H", raw, off + 1055, idx + 1)
+                raw[off + 1058] = 1
+            parts.append(bytes(raw))
+        with open(reset_vob, "wb") as f:
+            for p in parts:
+                f.write(p)
+        vobus, _, segs = transcoder.scan_vts_vobus([reset_vob], fps=29.97, return_segments=True)
+        assert len(segs) == 4
+        assert sum(1 for s in segs[1:] if s.get("pts_reset")) == 3
+        work = transcoder.work_path(d, "VTS_01_VIDEO.mp4")
+        transcoder.transcode_video([reset_vob], None, work, crf=30, preset="veryfast", segments=segs, is_menu=False, audio_ids=[0x80])
+        transcoder.finish_video(work, d, "VTS_01_VIDEO.mp4")
+        dur = _ffprobe_duration(os.path.join(d, "VTS_01_VIDEO.mp4"))
+        assert 3.85 <= dur <= 4.15, f"Expected ~4.0s duration after 3 PTS resets, got {dur:.3f}s"
+        print(f"Multi-VOB PTS-reset segmentation & full duration ({dur:.2f}s): OK")
 
 
 if __name__ == "__main__":

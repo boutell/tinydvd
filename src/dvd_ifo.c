@@ -78,6 +78,7 @@ static dvd_pgc_t *parse_pgc(const uint8_t *data, size_t size, size_t base) {
 
     pgc->nr_of_programs = data[base + 0x02];
     pgc->nr_of_cells = data[base + 0x03];
+    pgc->prohibited_ops = be32(data + base + 0x08);
 
     for (int i = 0; i < 32; i++) {
         pgc->subp_control[i] = be32(data + base + 0x1C + (size_t)i * 4U);
@@ -561,6 +562,7 @@ bool dvd_nav_read_pci(dvd_pci_t *pci, const uint8_t *buf, size_t buf_len) {
     }
     memset(pci, 0, sizeof(*pci));
 
+    pci->vobu_uop_ctl = be32(buf + 0x08);
     pci->hli.hl_gi.hli_ss = (uint8_t)(be16(buf + 0x60) & 0x0003U);
     pci->hli.hl_gi.btn_ns = (uint8_t)(buf[0x72] & 0x3FU);
     if (pci->hli.hl_gi.btn_ns > 36) {

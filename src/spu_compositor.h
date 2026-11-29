@@ -39,6 +39,12 @@ void spu_compositor_set_clut(spu_compositor_t *spu, const uint32_t *clut16);
 void spu_compositor_set_active_stream(spu_compositor_t *spu, uint8_t substream_id);
 
 /**
+ * When true, decode only subpicture units containing FSTA_DSP (0x00) forced-start
+ * commands and ignore ordinary non-forced subtitles (STA_DSP).
+ */
+void spu_compositor_set_forced_only(spu_compositor_t *spu, bool forced_only);
+
+/**
  * Clear current SPU bitmap and highlight state (e.g. on domain/cell transitions).
  */
 void spu_compositor_clear(spu_compositor_t *spu);
