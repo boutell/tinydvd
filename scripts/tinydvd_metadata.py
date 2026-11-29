@@ -605,7 +605,11 @@ def main() -> None:
     overrides = {"director": args.director, "cast": args.cast, "genres": args.genres, "overview": args.overview}
 
     def enrich(path: str) -> None:
-        enrich_movie(path, title=args.title, year=args.year, tmdb_key=args.tmdb_key, omdb_key=args.omdb_key,
+        # Redoing a package's lookup: the title it already has (perhaps one
+        # corrected with --title) beats its file name, which may be a disc
+        # label or "<name> (2)"
+        title = args.title or str(tinydvd_archive.read_metadata(path).get("title") or "").strip() or None
+        enrich_movie(path, title=title, year=args.year, tmdb_key=args.tmdb_key, omdb_key=args.omdb_key,
                      overrides=overrides, sidecar=args.sidecar)
 
     is_disc_dir = any(n.upper() == "VIDEO_TS.IFO" for n in tinydvd_archive.list_members(args.target))

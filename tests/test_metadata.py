@@ -202,12 +202,41 @@ def test_import_preview(tmp: str) -> None:
     print("  - Previewing an import's movie details (tinydvd --lookup): OK")
 
 
+def test_relookup_keeps_corrected_title(tmp: str) -> None:
+    """Redoing a folder's lookup goes by each package's stored title, not its file name"""
+    import shutil
+    folder = os.path.join(tmp, "relookup")
+    os.makedirs(folder)
+    pkg = os.path.join(folder, "Dune Part Two Ok (2).tdvd")
+    shutil.copy(os.path.join(REPO_ROOT, "tests", "fixtures", "TestDisc.tdvd"), pkg)
+    searched = []
+
+    def fake(url: str, params: dict | None = None) -> dict:
+        if (params or {}).get("list") == "search":
+            searched.append(params["srsearch"])
+        return {}
+
+    real_get, real_argv = M._get_json, sys.argv
+    M._get_json = fake
+    try:
+        sys.argv = ["tinydvd_metadata.py", pkg, "--title", "Eulogy"]   # corrected by hand
+        M.main()
+        sys.argv = ["tinydvd_metadata.py", folder]                     # then the whole folder
+        M.main()
+    finally:
+        M._get_json, sys.argv = real_get, real_argv
+    assert [q.split(" haswbstatement")[0] for q in searched] == ["Eulogy", "Eulogy"], searched
+    assert tinydvd_archive.read_metadata(pkg)["title"] == "Eulogy"
+    print("  - Redoing a folder's lookup keeps corrected titles: OK")
+
+
 def main() -> int:
     print("=== Movie details lookup tests ===")
     with tempfile.TemporaryDirectory() as tmp:
         test_choosing_among_remakes()
         test_volume_info(tmp)
         test_import_preview(tmp)
+        test_relookup_keeps_corrected_title(tmp)
     print("All movie details lookup tests passed!")
     return 0
 
