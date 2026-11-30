@@ -53,6 +53,7 @@ from tinydvd_desktop_ui import (
     Rect,
     TextField,
     TinyDVDDesktopUI,
+    format_card_title,
     format_playback_time,
     parse_png_sar,
 )
@@ -561,6 +562,8 @@ def test_import_dvd_workflow(core: TinyDVDCore) -> None:
             assert status0["platform"] == sys.platform
             st, _, html_body = http_get(server, "/")
             assert st == 200 and b'id="import-source-hint"' in html_body
+            assert b"padding-top: 75%" in html_body and b"object-fit: contain" in html_body
+            assert b"movie-year-badge" not in html_body
 
             st, _, body = http_post_json(server, "/api/import/start",
                                          {"source": src_dir, "title": "Dune Imported", "skip_enrichment": True})
@@ -747,6 +750,10 @@ def test_desktop_ui_helpers(core: TinyDVDCore, tdvd_path: str) -> None:
     assert format_playback_time(-5.0) == "00:00"
     assert format_playback_time(float("nan")) == "00:00"
 
+    assert format_card_title("Dune", 2021) == "Dune (2021)"
+    assert format_card_title("Dragons Lair", 0) == "Dragons Lair"
+    assert format_card_title("Dune (2021)", 2021) == "Dune (2021)"
+
     # TinyDVDDesktopUI.handle_event coverage (shortcuts, typing, mouse, scroll, player HUD & remote)
     tmp_lib_dir = tempfile.mkdtemp(prefix="tinydvd_test_ui_")
     try:
@@ -867,6 +874,9 @@ def test_desktop_ui_helpers(core: TinyDVDCore, tdvd_path: str) -> None:
 
             # Arrow scroll & mouse wheel & mouse down
             ui.compute_layout_rects(1280, 800, False)
+            assert ui.card_hits
+            card_r = ui.card_hits[0][0]
+            assert abs((card_r.h - 148.0) / card_r.w - 0.75) < 0.01
             ui.max_scroll_y = 200.0
             ev = DesktopUIEvent(type=EVT_KEYDOWN, keysym=SDLK_DOWN)
             assert ui.handle_event(ev, 1280, 800, False)[0] and ui.scroll_y > 0.0

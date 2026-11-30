@@ -135,6 +135,13 @@ ICON_VOLUME_ON = 9
 ICON_VOLUME_MUTED = 10
 
 
+def format_card_title(title: str, year: int) -> str:
+    """Append (YYYY) to card title when year is known and not already in title."""
+    if year > 0 and f"({year})" not in title:
+        return f"{title} ({year})"
+    return title
+
+
 def format_playback_time(sec: float) -> str:
     """Format playback seconds as MM:SS or HH:MM:SS."""
     if not sec or not math.isfinite(sec) or sec <= 0.0:
@@ -969,9 +976,9 @@ class TinyDVDDesktopUI:
                 gap = 20.0
                 grid_top = 88.0
                 avail_w = max(220.0, float(win_w) - pad * 2.0)
-                cols = max(1, int((avail_w + gap) / 225.0))
+                cols = max(1, int((avail_w + gap) / 280.0))
                 card_w = (avail_w - (cols - 1) * gap) / cols
-                thumb_h = min(card_w * (4.0 / 3.0), 360.0)
+                thumb_h = min(card_w * (3.0 / 4.0), 270.0)
                 info_h = 148.0
                 card_h = thumb_h + info_h
 
@@ -1328,30 +1335,22 @@ class TinyDVDDesktopUI:
                     self.ctx, r.x + 1.0, r.y + 1.0, r.w - 2.0, thumb_h - 1.0, 0.0, 0,
                     0.078, 0.090, 0.102, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0
                 )
-                if not self._draw_card_thumbnail(item, r.x, r.y, r.w, thumb_h):
+                if not self._draw_card_thumbnail(item, r.x + 1.0, r.y + 1.0, r.w - 2.0, thumb_h - 1.0):
                     self._draw_text(
                         "DVD", r.x, r.y + thumb_h * 0.5 - 14.0, r.w, 1, 22.0, True, False,
                         (0.40, 0.99, 0.95, 0.35), ALIGN_CENTER,
                     )
                 self.core.lib.tdvd_canvas_restore(self.ctx)
 
-                if item.year > 0:
-                    yr_r = Rect(r.x + r.w - 48.0, r.y + 8.0, 40.0, 20.0)
-                    self.core.lib.tdvd_canvas_rounded_rect(
-                        self.ctx, yr_r.x, yr_r.y, yr_r.w, yr_r.h, 5.0, 0,
-                        0.0, 0.0, 0.0, 0.80, 1.0, 0.40, 0.99, 0.95, 0.45
-                    )
-                    self._draw_text(
-                        str(item.year), yr_r.x, yr_r.y + yr_r.h * 0.5, yr_r.w, 1, 11.5, True, False,
-                        (0.40, 0.99, 0.95, 1.0), ALIGN_CENTER, vcenter=True,
-                    )
-
                 # Info Block
                 ix = r.x + 12.0
                 iw = r.w - 24.0
                 iy = r.y + thumb_h + 10.0
 
-                self._draw_text(item.title, ix, iy, iw, 1, 15.0, True, False, (1.0, 1.0, 1.0, 1.0), ALIGN_LEFT)
+                self._draw_text(
+                    format_card_title(item.title, item.year),
+                    ix, iy, iw, 1, 15.0, True, False, (1.0, 1.0, 1.0, 1.0), ALIGN_LEFT,
+                )
                 iy += 22.0
 
                 if item.director:

@@ -1139,7 +1139,7 @@ int tdvd_canvas_draw_cached_png(tdvd_desktop_ctx_t *ctx, const char *cache_key,
             double eff_h = (double)ih;
             double sx = w / eff_w;
             double sy = h / eff_h;
-            double sc = fmax(sx, sy);
+            double sc = fmin(sx, sy);
             double dw = eff_w * sc;
             double dh = eff_h * sc;
             double ox = x + (w - dw) * 0.5;
