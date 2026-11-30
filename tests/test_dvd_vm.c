@@ -22,6 +22,7 @@
 #define MENU_VIDEO "VTS_01_0_VIDEO.mp4"
 #define TITLE_VIDEO "VTS_01_VIDEO.mp4"
 #define SEC 1000000000LL
+#define MAX_SEEK_LOG 256
 
 typedef struct {
     pthread_mutex_t lock;
@@ -29,6 +30,7 @@ typedef struct {
     int loads;
     int64_t seek_pts;
     int seeks;
+    int64_t seek_log[MAX_SEEK_LOG];
     int active_button;
     int button_count;
     char osd[256];
@@ -52,6 +54,8 @@ static void on_event(void *user_data, const dvd_vm_event_t *ev) {
         break;
     case DVD_VM_EVENT_SEEK:
         obs.seek_pts = ev->pts_nanos;
+        if (obs.seeks < MAX_SEEK_LOG)
+            obs.seek_log[obs.seeks] = ev->pts_nanos;
         obs.seeks++;
         break;
     case DVD_VM_EVENT_HIGHLIGHT:
@@ -139,16 +143,34 @@ static void expect_playing(const char *name, const char *step) {
            step, name, snapshot().video);
 }
 
-/* Seek to about `sec` seconds into the title, reported via a SEEK event or
- * the playback position */
+typedef struct {
+    int seeks_before;
+    double sec;
+} seek_expect_t;
+
+static int seeked_near(const observed_t *s, const void *arg) {
+    const seek_expect_t *w = (const seek_expect_t *)arg;
+    int end = s->seeks < MAX_SEEK_LOG ? s->seeks : MAX_SEEK_LOG;
+    for (int i = w->seeks_before; i < end; i++) {
+        double got = s->seek_log[i] >= 0 ? (double)s->seek_log[i] / SEC : -1.0;
+        if (got >= w->sec - 1.0 && got <= w->sec + 1.0)
+            return 1;
+    }
+    return 0;
+}
+
+/* Wait for a SEEK event near `sec` seconds since `seeks_before`. Scanning the
+ * recorded seek log avoids racing a short follow-up VOBU (e.g. a 75 ms tail
+ * finishing and jumping back to 0.00 s in the menu). */
 static void expect_position(double sec, int seeks_before, const char *step) {
-    wait_until(seeked_since, &seeks_before);
-    usleep(50000);
-    observed_t s = snapshot();
-    int64_t pts = (s.seeks > seeks_before) ? s.seek_pts : -1;
-    double got = pts >= 0 ? (double)pts / SEC : -1;
-    EXPECT(got >= sec - 1.0 && got <= sec + 1.0,
-           "%s: expected position near %.1fs, got %.2fs", step, sec, got);
+    seek_expect_t want = { .seeks_before = seeks_before, .sec = sec };
+    if (!wait_until(seeked_near, &want)) {
+        observed_t s = snapshot();
+        int64_t pts = (s.seeks > seeks_before) ? s.seek_pts : -1;
+        double got = pts >= 0 ? (double)pts / SEC : -1.0;
+        EXPECT(0, "%s: expected position near %.1fs, got %.2fs (seeks %d -> %d)",
+               step, sec, got, seeks_before, s.seeks);
+    }
 }
 
 static void put_be16(uint8_t *p, uint16_t v) {
@@ -407,6 +429,7 @@ static void test_bov_synthetic(void) {
     fclose(f);
 
     memset(&obs, 0, sizeof(obs));
+    pthread_mutex_init(&obs.lock, NULL);
     obs.seek_pts = -1;
     spu_compositor_t *spu = spu_compositor_create();
     assert(spu != NULL);
@@ -542,6 +565,7 @@ int main(int argc, char **argv) {
     /* Back to the menu, left to button 1, which plays from the start */
     dvd_vm_bridge_menu(vm);
     expect_playing(MENU_VIDEO, "menu key from title");
+    EXPECT(wait_until(button_count_is, &two), "menu key from title: HLI not active");
     dvd_vm_bridge_left_button(vm);
     EXPECT(wait_until(button_is, &one), "left: expected button 1 active, have %d",
            snapshot().active_button);
