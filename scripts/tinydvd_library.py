@@ -265,10 +265,104 @@ def _unescape_mount_field(field: str) -> str:
     return re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), field)
 
 
-def optical_device_for(path: str, mounts_file: str = "/proc/self/mounts", platform: str | None = None) -> str:
+def _parse_darwin_mounts(text: str) -> list[dict]:
+    """Parse macOS `mount` output lines for /dev/* mounts."""
+    entries: list[dict] = []
+    for line in text.splitlines():
+        m = re.match(r"^(/dev/\S+)\s+on\s+(.+)\s+\(([^()]+)\)\s*$", line.strip())
+        if not m:
+            continue
+        opts_raw = [o.strip().lower() for o in m.group(3).split(",") if o.strip()]
+        entries.append({
+            "device": m.group(1),
+            "mount_point": m.group(2),
+            "fstype": opts_raw[0] if opts_raw else "",
+            "opts": set(opts_raw[1:]),
+        })
+    return entries
+
+
+def _read_darwin_mounts(mounts_text: str | None = None) -> list[dict]:
+    """Return parsed macOS mounts, using synthetic text when given."""
+    if mounts_text is not None:
+        return _parse_darwin_mounts(mounts_text)
+    import subprocess
+    mount_cmd = "/sbin/mount" if os.path.exists("/sbin/mount") else "mount"
+    try:
+        res = subprocess.run([mount_cmd], capture_output=True, text=True, timeout=5)
+    except (OSError, subprocess.SubprocessError):
+        return []
+    if res.returncode != 0:
+        return []
+    return _parse_darwin_mounts(res.stdout)
+
+
+def _normalize_darwin_dev(device: str) -> str:
+    """Resolve symlinks and map /dev/rdiskN -> /dev/diskN."""
+    resolved = os.path.realpath(device)
+    return re.sub(r"^/dev/r(disk[0-9]+(?:s[0-9]+)?)$", r"/dev/\1", resolved)
+
+
+def _raw_darwin_dev(device: str) -> str:
+    """Map /dev/diskN (or /dev/diskNs1) to whole raw device /dev/rdiskN."""
+    return re.sub(r"^/dev/r?(disk[0-9]+)(?:s[0-9]+)?$", r"/dev/r\1", device)
+
+
+def _darwin_diskutil_info(device: str) -> dict:
+    """Query `diskutil info -plist` on macOS, or {} if unavailable."""
+    import plistlib
+    import subprocess
+    diskutil_cmd = "/usr/sbin/diskutil" if os.path.exists("/usr/sbin/diskutil") else "diskutil"
+    norm = _normalize_darwin_dev(device)
+    try:
+        res = subprocess.run([diskutil_cmd, "info", "-plist", norm], capture_output=True, timeout=5)
+    except (OSError, subprocess.SubprocessError):
+        return {}
+    if res.returncode != 0 or not res.stdout:
+        return {}
+    try:
+        data = plistlib.loads(res.stdout)
+    except Exception:
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _darwin_is_optical_info(info: dict) -> bool:
+    """True when diskutil metadata describes a physical optical drive, not a disk image."""
+    if not info:
+        return False
+    if info.get("VirtualOrPhysical") == "Virtual":
+        return False
+    if info.get("BusProtocol") == "Disk Image":
+        return False
+    return bool(info.get("OpticalDeviceType") or info.get("OpticalMediaType"))
+
+
+def _darwin_best_mount_for(path: str, entries: list[dict]) -> dict | None:
+    """Longest-prefix macOS mount entry containing path."""
+    real = os.path.realpath(path)
+    best_mp = ""
+    best_entry = None
+    for entry in entries:
+        mp_real = os.path.realpath(entry["mount_point"])
+        if real == mp_real or mp_real == "/" or real.startswith(mp_real.rstrip("/") + "/"):
+            if len(mp_real) > len(best_mp):
+                best_mp = mp_real
+                best_entry = entry
+    return best_entry
+
+
+def optical_device_for(
+    path: str,
+    mounts_file: str = "/proc/self/mounts",
+    platform: str | None = None,
+    darwin_mounts: str | None = None,
+    darwin_diskinfo=None,
+) -> str:
     """
-    The optical drive (e.g. /dev/sr0) whose disc is mounted at or above path,
-    or "" if path isn't on a disc in a drive (Linux only).
+    The optical drive (e.g. /dev/sr0 on Linux, /dev/rdiskN on macOS) whose disc
+    is mounted at or above path, or "" if path isn't on a disc in a drive
+    (Linux and macOS).
 
     A commercial DVD's video files are usually CSS-encrypted, and the drive
     refuses to read those sectors (Input/output error) until something
@@ -276,7 +370,19 @@ def optical_device_for(path: str, mounts_file: str = "/proc/self/mounts", platfo
     from the drive with dvdbackup (libdvdcss) can, so imports rip mounted
     discs from their drive.
     """
-    if not (platform or sys.platform).startswith("linux"):
+    plat = platform or sys.platform
+    if plat == "darwin":
+        best_entry = _darwin_best_mount_for(path, _read_darwin_mounts(darwin_mounts))
+        if not best_entry or not best_entry["device"].startswith("/dev/"):
+            return ""
+        if darwin_diskinfo is None and best_entry["fstype"] in ("apfs", "autofs", "devfs", "tmpfs"):
+            return ""
+        dev = best_entry["device"]
+        info = darwin_diskinfo(dev) if darwin_diskinfo is not None else _darwin_diskutil_info(dev)
+        if not _darwin_is_optical_info(info) and darwin_diskinfo is None and info.get("ParentWholeDisk"):
+            info = _darwin_diskutil_info(f"/dev/{info['ParentWholeDisk']}")
+        return _raw_darwin_dev(dev) if _darwin_is_optical_info(info) else ""
+    if not plat.startswith("linux"):
         return ""
     if platform is None:
         # The device the folder's filesystem lives on, straight from the
@@ -318,6 +424,11 @@ def describe_source_device(path: str) -> str:
     if stat.S_ISBLK(st.st_mode) or stat.S_ISCHR(st.st_mode):
         return "a device"
     dev = f"{os.major(st.st_dev)}:{os.minor(st.st_dev)}"
+    if sys.platform == "darwin":
+        entry = _darwin_best_mount_for(path, _read_darwin_mounts())
+        if entry is not None:
+            return f"device {dev} = {entry['device']} ({entry['fstype']})"
+        return f"device {dev}"
     try:
         return f"device {dev} = {os.path.basename(os.readlink('/sys/dev/block/' + dev))}"
     except OSError:
@@ -410,24 +521,73 @@ def _label_title_hint(dev: str) -> str:
     return "" if stem == "DVD" else stem
 
 
-def detect_default_source() -> tuple[str, str]:
+def detect_default_source(
+    platform: str | None = None,
+    darwin_mounts: str | None = None,
+    darwin_diskinfo=None,
+    volumes_dir: str | None = None,
+) -> tuple[str, str]:
     """
     A mounted DVD volume or optical drive, and the name an import of it would
     get (from the disc's label), or "" if there's no label to go by
     """
+    plat = platform or sys.platform
     candidates: list[tuple[str, str]] = []
-    if sys.platform == "darwin":
-        volumes_dir = "/Volumes"
-        if os.path.isdir(volumes_dir):
+    if plat == "darwin":
+        scored: list[tuple[int, str, str, str]] = []
+        seen_mps: set[str] = set()
+        for entry in _read_darwin_mounts(darwin_mounts):
+            mp = entry["mount_point"]
+            if not mp.startswith("/Volumes/") or entry["fstype"] == "cddafs":
+                continue
+            seen_mps.add(os.path.realpath(mp))
+            has_dvd = is_dvd_dir(mp)
+            perm_err = False
+            if not has_dvd:
+                try:
+                    os.listdir(mp)
+                except PermissionError:
+                    perm_err = True
+                except OSError:
+                    pass
+            info: dict = {}
+            if entry["fstype"] in ("udf", "cd9660", "hfs") or darwin_diskinfo is not None:
+                dev = entry["device"]
+                info = darwin_diskinfo(dev) if darwin_diskinfo is not None else _darwin_diskutil_info(dev)
+                if not _darwin_is_optical_info(info) and darwin_diskinfo is None and info.get("ParentWholeDisk"):
+                    info = _darwin_diskutil_info(f"/dev/{info['ParentWholeDisk']}")
+            is_opt = _darwin_is_optical_info(info)
+            if is_opt and has_dvd:
+                prio = 0
+            elif is_opt and (perm_err or entry["fstype"] in ("udf", "cd9660")):
+                prio = 1
+            elif has_dvd:
+                prio = 2
+            elif entry["fstype"] == "udf" and "read-only" in entry["opts"] and not info and perm_err:
+                # Sandboxed/TCC processes can be blocked from diskutil and /Volumes reads
+                # simultaneously; a read-only UDF mount under /Volumes/ still marks a disc.
+                prio = 3
+            else:
+                continue
+            scored.append((prio, mp.lower(), mp, import_output_stem(mp)))
+
+        vol_dir = volumes_dir if volumes_dir is not None else ("" if darwin_mounts is not None else "/Volumes")
+        if vol_dir and os.path.isdir(vol_dir):
             try:
-                for entry in sorted(os.listdir(volumes_dir)):
+                for entry in sorted(os.listdir(vol_dir)):
                     if entry.startswith("."):
                         continue
-                    vp = os.path.join(volumes_dir, entry)
+                    vp = os.path.join(vol_dir, entry)
+                    if os.path.realpath(vp) in seen_mps:
+                        continue
                     if os.path.isdir(vp) and is_dvd_dir(vp):
-                        candidates.append((vp, import_output_stem(vp)))
+                        scored.append((2, vp.lower(), vp, import_output_stem(vp)))
             except OSError:
                 pass
+        if scored:
+            scored.sort(key=lambda item: (item[0], item[1]))
+            return (scored[0][2], scored[0][3])
+        return ("", "")
     else:
         for base_dir in ("/media", "/run/media", "/mnt"):
             if not os.path.isdir(base_dir):
@@ -480,8 +640,25 @@ def import_output_stem(src: str, title: str = "") -> str:
     return _clean_output_stem(_clean_disc_label(b) if b.isupper() else b)
 
 
-def mount_point_of(device: str, mounts_file: str = "/proc/self/mounts") -> str:
+def mount_point_of(
+    device: str,
+    mounts_file: str = "/proc/self/mounts",
+    platform: str | None = None,
+    darwin_mounts: str | None = None,
+) -> str:
     """Where the disc in a drive (e.g. /dev/sr0) is mounted, or "" if it isn't"""
+    plat = platform or sys.platform
+    if plat == "darwin" and (darwin_mounts is not None or mounts_file == "/proc/self/mounts"):
+        target = _normalize_darwin_dev(device)
+        entries = _read_darwin_mounts(darwin_mounts)
+        for entry in entries:
+            if _normalize_darwin_dev(entry["device"]) == target:
+                return entry["mount_point"]
+        if re.fullmatch(r"/dev/disk[0-9]+", target):
+            for entry in entries:
+                if _normalize_darwin_dev(entry["device"]).startswith(target + "s"):
+                    return entry["mount_point"]
+        return ""
     target = os.path.realpath(device)
     try:
         with open(mounts_file, "r", encoding="utf-8", errors="replace") as f:
@@ -1034,6 +1211,7 @@ class TinyDVDLibrary:
         with self.import_lock:
             elapsed = int(time.time() - self.imp_start_time) if self.imp_start_time > 0 else 0
             return {
+                "platform": sys.platform,
                 "state_code": self.imp_state,
                 "state": IMPORT_STATE_NAMES.get(self.imp_state, "idle"),
                 "active": self.imp_active,

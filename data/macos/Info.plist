@@ -25,6 +25,8 @@
     <string>public.app-category.entertainment</string>
     <key>NSHighResolutionCapable</key>
     <true/>
+    <key>NSRemovableVolumesUsageDescription</key>
+    <string>TinyDVD reads inserted DVDs and mounted optical volumes to import them into your library.</string>
 
     <!-- .tdvd / .tinydvd files: TinyDVD defines the type and opens it -->
     <key>UTExportedTypeDeclarations</key>

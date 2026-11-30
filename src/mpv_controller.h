@@ -59,6 +59,17 @@ bool mpv_controller_needs_render(mpv_controller_t *ctrl);
 float mpv_controller_get_display_aspect(mpv_controller_t *ctrl);
 
 /**
+ * Known duration of the current loaded video in seconds, or 0.0 if unknown.
+ */
+double mpv_controller_get_duration(mpv_controller_t *ctrl);
+
+/**
+ * Current mute state and setter for the desktop player UI.
+ */
+bool mpv_controller_is_muted(mpv_controller_t *ctrl);
+void mpv_controller_set_muted(mpv_controller_t *ctrl, bool muted);
+
+/**
  * Underlying mpv handle.
  */
 mpv_handle *mpv_controller_get_handle(mpv_controller_t *ctrl);

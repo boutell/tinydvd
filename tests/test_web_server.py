@@ -28,6 +28,8 @@ from tinydvd_core import DesktopUIEvent, TinyDVDCore
 from tinydvd_desktop_ui import (
     EVT_KEYDOWN,
     EVT_MOUSE_DOWN,
+    EVT_MOUSE_MOTION,
+    EVT_MOUSE_UP,
     EVT_MOUSE_WHEEL,
     EVT_TEXTINPUT,
     FOCUS_NONE,
@@ -36,15 +38,22 @@ from tinydvd_desktop_ui import (
     SDLK_BACKSPACE,
     SDLK_DOWN,
     SDLK_ESCAPE,
+    SDLK_KP_ENTER,
+    SDLK_LEFT,
+    SDLK_RETURN,
+    SDLK_RIGHT,
     SDLK_UP,
     SDLK_a,
     SDLK_f,
+    SDLK_q,
+    SDLK_r,
     SDLK_v,
     SDLK_x,
     SDL_BUTTON_LEFT,
     Rect,
     TextField,
     TinyDVDDesktopUI,
+    format_playback_time,
     parse_png_sar,
 )
 from tinydvd_library import TinyDVDLibrary, disc_id_for_path
@@ -197,6 +206,7 @@ def test_http_and_websocket_endpoints(core: TinyDVDCore, tdvd_path: str) -> None
         assert st == 200
         assert "text/html" in hdrs.get("content-type", "")
         assert b"TinyDVD Web Player" in body
+        assert b'id="btn-mute"' in body
         print(f"  - GET /: OK (HTTP 200, HTML SPA served, {len(body)} bytes)")
 
         # 2. GET /api/library
@@ -546,7 +556,11 @@ def test_import_dvd_workflow(core: TinyDVDCore) -> None:
         try:
             st, _, body = http_get(server, "/api/import/status")
             assert st == 200
-            assert json.loads(body)["state"] == "idle"
+            status0 = json.loads(body)
+            assert status0["state"] == "idle"
+            assert status0["platform"] == sys.platform
+            st, _, html_body = http_get(server, "/")
+            assert st == 200 and b'id="import-source-hint"' in html_body
 
             st, _, body = http_post_json(server, "/api/import/start",
                                          {"source": src_dir, "title": "Dune Imported", "skip_enrichment": True})
@@ -644,7 +658,20 @@ def test_duplicate_dvd_import_disambiguation(core: TinyDVDCore) -> None:
         shutil.rmtree(src2_dir, ignore_errors=True)
 
 
-def test_desktop_ui_helpers(core: TinyDVDCore) -> None:
+def _rects_overlap(a: Rect, b: Rect) -> bool:
+    return (
+        a.x < b.x + b.w - 0.5
+        and a.x + a.w > b.x + 0.5
+        and a.y < b.y + b.h - 0.5
+        and a.y + a.h > b.y + 0.5
+    )
+
+
+def _rect_center(r: Rect) -> tuple[int, int]:
+    return int(round(r.x + r.w * 0.5)), int(round(r.y + r.h * 0.5))
+
+
+def test_desktop_ui_helpers(core: TinyDVDCore, tdvd_path: str) -> None:
     print("Testing Python Desktop UI helpers (TextField, PNG pHYs SAR, Pango hit-test)...")
 
     # TextField editing, UTF-8 selection, word navigation, and deletion
@@ -712,11 +739,43 @@ def test_desktop_ui_helpers(core: TinyDVDCore) -> None:
     assert not r.contains(9.9, 20.0)
     assert not Rect().contains(0.0, 0.0)
 
-    # TinyDVDDesktopUI.handle_event coverage (shortcuts, typing, mouse, scroll)
+    # format_playback_time edge cases
+    assert format_playback_time(0.0) == "00:00"
+    assert format_playback_time(48.9) == "00:48"
+    assert format_playback_time(71.0) == "01:11"
+    assert format_playback_time(3661.0) == "01:01:01"
+    assert format_playback_time(-5.0) == "00:00"
+    assert format_playback_time(float("nan")) == "00:00"
+
+    # TinyDVDDesktopUI.handle_event coverage (shortcuts, typing, mouse, scroll, player HUD & remote)
     tmp_lib_dir = tempfile.mkdtemp(prefix="tinydvd_test_ui_")
     try:
+        shutil.copy2(tdvd_path, os.path.join(tmp_lib_dir, "TestDisc.tdvd"))
         lib = TinyDVDLibrary(tmp_lib_dir)
         try:
+            class _SpyLib:
+                def __init__(self, real_lib):
+                    self._real = real_lib
+                    self.actions: list[tuple[bytes, int, int, float]] = []
+                    self.mute_calls: list[int] = []
+                    self.escape_return = 0
+
+                def tdvd_desktop_vm_action(self, ctx, action: bytes, x: int, y: int, darg: float) -> int:
+                    self.actions.append((action, int(x), int(y), float(darg)))
+                    if action == b"escape":
+                        return self.escape_return
+                    return 1
+
+                def tdvd_desktop_set_muted(self, ctx, muted: int) -> None:
+                    self.mute_calls.append(int(muted))
+
+                def __getattr__(self, name: str):
+                    return getattr(self._real, name)
+
+            class _SpyCore:
+                def __init__(self, real_core: TinyDVDCore):
+                    self.lib = _SpyLib(real_core.lib)
+
             ui = TinyDVDDesktopUI(core, None, lib)
             ui.compute_layout_rects(1280, 800, False)
 
@@ -758,7 +817,56 @@ def test_desktop_ui_helpers(core: TinyDVDCore) -> None:
             ui.handle_event(ev, 1280, 800, False)
             assert ui.focus == FOCUS_NONE
 
+            # Search-focus bug regression: pressing Enter from FOCUS_SEARCH clears focus,
+            # and even if FOCUS_SEARCH were left set in player view it must NOT eat player keys.
+            ui.focus = FOCUS_SEARCH
+            ui.tf_search.set_text("Test")
+            ui.sync_catalog_snapshot()
+            assert ui.filtered_indices, "Expected copied TestDisc.tdvd in search results"
+            ev = DesktopUIEvent(type=EVT_KEYDOWN, keysym=SDLK_RETURN)
+            consumed, play_path, _, _ = ui.handle_event(ev, 1280, 800, False)
+            assert consumed and play_path.endswith("TestDisc.tdvd")
+            assert ui.focus == FOCUS_NONE, "Launching movie from search bar must clear search focus"
+
+            ui.focus = FOCUS_SEARCH
+            for k in (SDLK_LEFT, SDLK_RIGHT, SDLK_UP, SDLK_DOWN, SDLK_RETURN, SDLK_KP_ENTER):
+                ev = DesktopUIEvent(type=EVT_KEYDOWN, keysym=k)
+                assert not ui.handle_event(ev, 1280, 800, True)[0], f"Search focus stole player key {k}"
+            ev = DesktopUIEvent(type=EVT_TEXTINPUT, text=b"x")
+            assert not ui.handle_event(ev, 1280, 800, True)[0]
+            ui.focus = FOCUS_NONE
+            ui.tf_search.set_text("")
+            ui.sync_catalog_snapshot()
+
+            # Import dialog prefill tracks disc insertion, swaps, ejects, and preserves manual edits
+            import tinydvd_desktop_ui as _ui_mod
+            _orig_detect = _ui_mod.detect_default_source
+            try:
+                _stub_disc = ("", "")
+                _ui_mod.detect_default_source = lambda: _stub_disc
+                ui.open_import_modal()
+                assert ui.tf_source.text == "" and ui.import_title_hint == ""
+                _stub_disc = ("/Volumes/EULOGY", "Eulogy")
+                ui.open_import_modal()
+                assert ui.tf_source.text == "/Volumes/EULOGY" and ui.import_title_hint == "Eulogy"
+                _stub_disc = ("/Volumes/DUNE", "Dune")
+                ui.open_import_modal()
+                assert ui.tf_source.text == "/Volumes/DUNE" and ui.import_title_hint == "Dune"
+                _stub_disc = ("", "")
+                ui.open_import_modal()
+                assert ui.tf_source.text == ""
+                ui.tf_source.set_text("/tmp/custom_rip")
+                _stub_disc = ("/Volumes/DUNE", "Dune")
+                ui.open_import_modal()
+                assert ui.tf_source.text == "/tmp/custom_rip"
+                ui.tf_source.set_text("")
+                ui.import_modal_open = False
+                ui.focus = FOCUS_NONE
+            finally:
+                _ui_mod.detect_default_source = _orig_detect
+
             # Arrow scroll & mouse wheel & mouse down
+            ui.compute_layout_rects(1280, 800, False)
             ui.max_scroll_y = 200.0
             ev = DesktopUIEvent(type=EVT_KEYDOWN, keysym=SDLK_DOWN)
             assert ui.handle_event(ev, 1280, 800, False)[0] and ui.scroll_y > 0.0
@@ -771,11 +879,207 @@ def test_desktop_ui_helpers(core: TinyDVDCore) -> None:
             assert ui.scroll_y > 0.0
 
             # Click + Import DVD button opens modal
-            imp_cx = int(ui.r_open_import.x + ui.r_open_import.w * 0.5)
-            imp_cy = int(ui.r_open_import.y + ui.r_open_import.h * 0.5)
+            imp_cx, imp_cy = _rect_center(ui.r_open_import)
             ev = DesktopUIEvent(type=EVT_MOUSE_DOWN, x=imp_cx, y=imp_cy, button=SDL_BUTTON_LEFT, clicks=1)
             consumed, _, _, _ = ui.handle_event(ev, 1280, 800, False)
             assert consumed and ui.import_modal_open
+            ui.close_import_modal()
+
+            # Player HUD, Shortcuts modal & Virtual Remote tests
+            spy_core = _SpyCore(core)
+            pui = TinyDVDDesktopUI(spy_core, ctypes.c_void_p(1), lib)
+            pui.on_enter_player_view()
+            pui.last_hud_visible = True
+
+            for w, h in ((1280, 800), (853, 480)):
+                pui.remote_open = True
+                pui.shortcuts_open = True
+                pui.compute_layout_rects(w, h, True)
+                top_bottom_rects = [
+                    pui.r_back_lib, pui.r_hud_shortcuts, pui.r_hud_progress_hit,
+                    pui.r_hud_play_pause, pui.r_hud_prev_chap, pui.r_hud_next_chap,
+                    pui.r_hud_menu, pui.r_hud_esc, pui.r_hud_remote,
+                    pui.r_hud_subs, pui.r_hud_audio, pui.r_hud_mute, pui.r_hud_fullscreen,
+                    pui.r_remote_box, pui.r_shortcuts_box,
+                ]
+                for r in top_bottom_rects:
+                    assert r.w > 0.0 and r.h > 0.0
+                    assert 0.0 <= r.x and r.x + r.w <= w
+                    assert 0.0 <= r.y and r.y + r.h <= h
+                bottom_row = [
+                    pui.r_hud_play_pause, pui.r_hud_prev_chap, pui.r_hud_next_chap,
+                    pui.r_hud_menu, pui.r_hud_esc, pui.r_hud_remote,
+                    pui.r_hud_subs, pui.r_hud_audio, pui.r_hud_mute, pui.r_hud_fullscreen,
+                ]
+                for i in range(len(bottom_row)):
+                    for j in range(i + 1, len(bottom_row)):
+                        assert not _rects_overlap(bottom_row[i], bottom_row[j])
+                assert not _rects_overlap(pui.r_remote_box, pui.r_hud_progress_hit)
+                assert not _rects_overlap(pui.r_remote_box, pui.r_hud_shortcuts)
+
+            pui.remote_open = False
+            pui.shortcuts_open = False
+            pui.compute_layout_rects(1280, 800, True)
+
+            # '?' button & '?' key toggle keyboard shortcuts modal; Esc closes it cleanly
+            sx, sy = _rect_center(pui.r_hud_shortcuts)
+            ev = DesktopUIEvent(type=EVT_MOUSE_DOWN, x=sx, y=sy, button=SDL_BUTTON_LEFT, clicks=1)
+            assert pui.handle_event(ev, 1280, 800, True)[0] and pui.shortcuts_open
+            # Click inside modal background is consumed without closing
+            mx_in, my_in = _rect_center(pui.r_shortcuts_box)
+            ev = DesktopUIEvent(type=EVT_MOUSE_DOWN, x=mx_in, y=my_in, button=SDL_BUTTON_LEFT, clicks=1)
+            assert pui.handle_event(ev, 1280, 800, True)[0] and pui.shortcuts_open
+            # Close button closes it
+            cx, cy = _rect_center(pui.r_shortcuts_close)
+            ev = DesktopUIEvent(type=EVT_MOUSE_DOWN, x=cx, y=cy, button=SDL_BUTTON_LEFT, clicks=1)
+            assert pui.handle_event(ev, 1280, 800, True)[0] and not pui.shortcuts_open
+
+            ev = DesktopUIEvent(type=EVT_TEXTINPUT, text=b"?")
+            assert pui.handle_event(ev, 1280, 800, True)[0] and pui.shortcuts_open
+            ev = DesktopUIEvent(type=EVT_KEYDOWN, keysym=SDLK_q)
+            assert not pui.handle_event(ev, 1280, 800, True)[0]
+            ev = DesktopUIEvent(type=EVT_KEYDOWN, keysym=SDLK_ESCAPE)
+            cons, _, _, do_back = pui.handle_event(ev, 1280, 800, True)
+            assert cons and (not do_back) and (not pui.shortcuts_open)
+
+            # Virtual remote toggle via Remote button and R key, plus all 7 remote buttons
+            rx, ry = _rect_center(pui.r_hud_remote)
+            assert pui.handle_event(
+                DesktopUIEvent(type=EVT_MOUSE_DOWN, x=rx, y=ry, button=SDL_BUTTON_LEFT, clicks=1),
+                1280, 800, True,
+            )[0]
+            assert pui.remote_open
+            assert pui.handle_event(DesktopUIEvent(type=EVT_KEYDOWN, keysym=SDLK_r), 1280, 800, True)[0]
+            assert not pui.remote_open
+            assert pui.handle_event(DesktopUIEvent(type=EVT_KEYDOWN, keysym=SDLK_r), 1280, 800, True)[0]
+            assert pui.remote_open
+
+            spy_core.lib.actions.clear()
+            for r_btn, exp_act in (
+                (pui.r_pad_up, b"up"),
+                (pui.r_pad_down, b"down"),
+                (pui.r_pad_left, b"left"),
+                (pui.r_pad_right, b"right"),
+                (pui.r_pad_ok, b"activate"),
+                (pui.r_pad_menu, b"menu"),
+            ):
+                bx, by = _rect_center(r_btn)
+                cons, _, _, do_back = pui.handle_event(
+                    DesktopUIEvent(type=EVT_MOUSE_DOWN, x=bx, y=by, button=SDL_BUTTON_LEFT, clicks=1),
+                    1280, 800, True,
+                )
+                assert cons and not do_back
+                assert spy_core.lib.actions[-1][0] == exp_act
+            # Esc on remote respects VM escape return (1 -> stayed in disc, 0 -> back to library)
+            ex, ey = _rect_center(pui.r_pad_esc)
+            spy_core.lib.escape_return = 1
+            cons, _, _, do_back = pui.handle_event(
+                DesktopUIEvent(type=EVT_MOUSE_DOWN, x=ex, y=ey, button=SDL_BUTTON_LEFT, clicks=1),
+                1280, 800, True,
+            )
+            assert cons and not do_back and spy_core.lib.actions[-1][0] == b"escape"
+            spy_core.lib.escape_return = 0
+            cons, _, _, do_back = pui.handle_event(
+                DesktopUIEvent(type=EVT_MOUSE_DOWN, x=ex, y=ey, button=SDL_BUTTON_LEFT, clicks=1),
+                1280, 800, True,
+            )
+            assert cons and do_back
+
+            # Padding inside virtual remote consumes click without dispatching an action
+            n_acts = len(spy_core.lib.actions)
+            cons, _, _, _ = pui.handle_event(
+                DesktopUIEvent(
+                    type=EVT_MOUSE_DOWN,
+                    x=int(pui.r_remote_box.x + 20),
+                    y=int(pui.r_remote_box.y + 20),
+                    button=SDL_BUTTON_LEFT,
+                    clicks=1,
+                ),
+                1280, 800, True,
+            )
+            assert cons and len(spy_core.lib.actions) == n_acts
+
+            # Bottom bar controls & progress bar scrubbing
+            for r_btn, exp_act in (
+                (pui.r_hud_play_pause, b"toggle_pause"),
+                (pui.r_hud_prev_chap, b"prev_chapter"),
+                (pui.r_hud_next_chap, b"next_chapter"),
+                (pui.r_hud_menu, b"menu"),
+                (pui.r_hud_subs, b"cycle_subs"),
+                (pui.r_hud_audio, b"cycle_audio"),
+            ):
+                bx, by = _rect_center(r_btn)
+                assert pui.handle_event(
+                    DesktopUIEvent(type=EVT_MOUSE_DOWN, x=bx, y=by, button=SDL_BUTTON_LEFT, clicks=1),
+                    1280, 800, True,
+                )[0]
+                assert spy_core.lib.actions[-1][0] == exp_act
+                assert pui.pressed_hud_id != ""
+                assert pui.handle_event(
+                    DesktopUIEvent(type=EVT_MOUSE_UP, x=bx, y=by, button=SDL_BUTTON_LEFT, clicks=1),
+                    1280, 800, True,
+                )[0]
+                assert pui.pressed_hud_id == ""
+
+            mx, my = _rect_center(pui.r_hud_mute)
+            for exp_muted in (True, False):
+                assert pui.handle_event(
+                    DesktopUIEvent(type=EVT_MOUSE_DOWN, x=mx, y=my, button=SDL_BUTTON_LEFT, clicks=1),
+                    1280, 800, True,
+                )[0]
+                assert pui.is_muted is exp_muted and pui.pressed_hud_id == "mute"
+                assert pui.handle_event(
+                    DesktopUIEvent(type=EVT_MOUSE_UP, x=mx, y=my, button=SDL_BUTTON_LEFT, clicks=1),
+                    1280, 800, True,
+                )[0]
+                assert pui.pressed_hud_id == ""
+            assert spy_core.lib.mute_calls == [1, 0]
+
+            fx, fy = _rect_center(pui.r_hud_fullscreen)
+            assert pui.handle_event(
+                DesktopUIEvent(type=EVT_MOUSE_DOWN, x=fx, y=fy, button=SDL_BUTTON_LEFT, clicks=1),
+                1280, 800, True,
+            )[0]
+            assert pui.consume_toggle_fullscreen() and not pui.consume_toggle_fullscreen()
+            pui.handle_event(DesktopUIEvent(type=EVT_MOUSE_UP, x=fx, y=fy, button=SDL_BUTTON_LEFT, clicks=1), 1280, 800, True)
+
+            pui.playback_dur = 100.0
+            mid_x = int(round(pui.r_hud_progress.x + pui.r_hud_progress.w * 0.5))
+            prog_y = int(round(pui.r_hud_progress_hit.y + pui.r_hud_progress_hit.h * 0.5))
+            assert pui.handle_event(
+                DesktopUIEvent(type=EVT_MOUSE_DOWN, x=mid_x, y=prog_y, button=SDL_BUTTON_LEFT, clicks=1),
+                1280, 800, True,
+            )[0]
+            assert spy_core.lib.actions[-1][0] == b"seek_abs"
+            assert abs(spy_core.lib.actions[-1][3] - 50.0) < 0.25
+            q3_x = int(round(pui.r_hud_progress.x + pui.r_hud_progress.w * 0.75))
+            assert pui.handle_event(
+                DesktopUIEvent(type=EVT_MOUSE_DOWN, x=q3_x, y=prog_y, button=SDL_BUTTON_LEFT, clicks=1),
+                1280, 800, True,
+            )[0]
+            assert spy_core.lib.actions[-1][0] == b"seek_abs"
+            assert abs(spy_core.lib.actions[-1][3] - 75.0) < 0.25
+
+            # Center of video passes through to DVD menus; floating remote still receives clicks when bars hide
+            assert not pui.handle_event(
+                DesktopUIEvent(type=EVT_MOUSE_MOTION, x=640, y=400, motion_state=0), 1280, 800, True
+            )[0]
+            assert not pui.handle_event(
+                DesktopUIEvent(type=EVT_MOUSE_DOWN, x=640, y=400, button=SDL_BUTTON_LEFT, clicks=1),
+                1280, 800, True,
+            )[0]
+            pui.last_hud_visible = False
+            pui.playback_paused = False
+            ok_x, ok_y = _rect_center(pui.r_pad_ok)
+            assert pui.handle_event(
+                DesktopUIEvent(type=EVT_MOUSE_DOWN, x=ok_x, y=ok_y, button=SDL_BUTTON_LEFT, clicks=1),
+                1280, 800, True,
+            )[0]
+            assert spy_core.lib.actions[-1][0] == b"activate"
+            assert not pui.handle_event(
+                DesktopUIEvent(type=EVT_MOUSE_DOWN, x=fx, y=fy, button=SDL_BUTTON_LEFT, clicks=1),
+                1280, 800, True,
+            )[0]
         finally:
             lib.destroy()
     finally:
@@ -843,7 +1147,7 @@ def main() -> int:
     core = TinyDVDCore()
     test_sha1_and_websocket_key()
     test_spu_png_encoding(core)
-    test_desktop_ui_helpers(core)
+    test_desktop_ui_helpers(core, tdvd)
     test_auth_and_request_rules(core, tdvd)
     test_http_and_websocket_endpoints(core, tdvd)
     test_library_directory_filtering_and_sse(core, tdvd)

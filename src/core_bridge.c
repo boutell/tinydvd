@@ -480,6 +480,33 @@ int tdvd_desktop_is_vm_running(tdvd_desktop_ctx_t *ctx) {
     return dvd_vm_bridge_is_running(ctx->bridge) ? 1 : 0;
 }
 
+int tdvd_desktop_get_playback_state(tdvd_desktop_ctx_t *ctx,
+                                    double *out_pos_sec,
+                                    double *out_dur_sec,
+                                    int *out_paused) {
+    if (!ctx || !ctx->mpv) {
+        if (out_pos_sec) *out_pos_sec = 0.0;
+        if (out_dur_sec) *out_dur_sec = 0.0;
+        if (out_paused)  *out_paused  = 0;
+        return 0;
+    }
+    player_adapter_t *a = mpv_controller_get_adapter(ctx->mpv);
+    if (out_pos_sec) *out_pos_sec = (double)player_adapter_get_pts_nanos(a) / 1e9;
+    if (out_dur_sec) *out_dur_sec = mpv_controller_get_duration(ctx->mpv);
+    if (out_paused)  *out_paused  = player_adapter_is_paused(a) ? 1 : 0;
+    return player_adapter_is_file_loaded(a) ? 1 : 0;
+}
+
+int tdvd_desktop_is_muted(tdvd_desktop_ctx_t *ctx) {
+    if (!ctx || !ctx->mpv) return 0;
+    return mpv_controller_is_muted(ctx->mpv) ? 1 : 0;
+}
+
+void tdvd_desktop_set_muted(tdvd_desktop_ctx_t *ctx, int muted) {
+    if (!ctx || !ctx->mpv) return;
+    mpv_controller_set_muted(ctx->mpv, muted != 0);
+}
+
 /* The one table of player actions, shared by the desktop player and web
  * sessions. Mouse coordinates are in DVD frame pixels. Returns 1 if the
  * action was recognised and taken. */
@@ -494,6 +521,7 @@ static int dispatch_vm_action(dvd_vm_bridge_t *vm, const char *action, int x, in
         { "right",        dvd_vm_bridge_right_button },
         { "activate",     dvd_vm_bridge_activate_button },
         { "pause",        dvd_vm_bridge_toggle_pause },
+        { "toggle_pause", dvd_vm_bridge_toggle_pause_only },
         { "menu",         dvd_vm_bridge_menu },
         { "prev_chapter", dvd_vm_bridge_prev_chapter },
         { "next_chapter", dvd_vm_bridge_next_chapter },
@@ -948,6 +976,125 @@ void tdvd_canvas_x_icon(tdvd_desktop_ctx_t *ctx, double cx, double cy,
     cairo_move_to(cr, cx + half_sz, cy - half_sz);
     cairo_line_to(cr, cx - half_sz, cy + half_sz);
     cairo_stroke(cr);
+    cairo_restore(cr);
+}
+
+static void fill_triangle(cairo_t *cr, double x1, double y1,
+                          double x2, double y2, double x3, double y3) {
+    cairo_move_to(cr, x1, y1);
+    cairo_line_to(cr, x2, y2);
+    cairo_line_to(cr, x3, y3);
+    cairo_close_path(cr);
+    cairo_fill(cr);
+}
+
+static void fill_speaker(cairo_t *cr, double cx, double cy, double sz) {
+    cairo_move_to(cr, cx - sz * 1.05, cy - sz * 0.40);
+    cairo_line_to(cr, cx - sz * 0.52, cy - sz * 0.40);
+    cairo_line_to(cr, cx + sz * 0.02, cy - sz * 0.88);
+    cairo_line_to(cr, cx + sz * 0.02, cy + sz * 0.88);
+    cairo_line_to(cr, cx - sz * 0.52, cy + sz * 0.40);
+    cairo_line_to(cr, cx - sz * 1.05, cy + sz * 0.40);
+    cairo_close_path(cr);
+    cairo_fill(cr);
+}
+
+void tdvd_canvas_player_icon(tdvd_desktop_ctx_t *ctx, int icon_id,
+                             double cx, double cy, double sz,
+                             double r, double g, double b, double a) {
+    if (!ctx || !ctx->active_cr || sz <= 0.0) return;
+    cairo_t *cr = ctx->active_cr;
+    cairo_save(cr);
+    cairo_new_path(cr);
+    cairo_set_source_rgba(cr, r, g, b, a);
+    switch (icon_id) {
+        case 1: /* Play */
+            fill_triangle(cr,
+                          cx - sz * 0.65, cy - sz * 0.85,
+                          cx + sz * 0.85, cy,
+                          cx - sz * 0.65, cy + sz * 0.85);
+            break;
+        case 2: { /* Pause */
+            double bw = sz * 0.42;
+            double gap = sz * 0.36;
+            double bh = sz * 1.65;
+            cairo_rectangle(cr, cx - gap * 0.5 - bw, cy - bh * 0.5, bw, bh);
+            cairo_rectangle(cr, cx + gap * 0.5, cy - bh * 0.5, bw, bh);
+            cairo_fill(cr);
+            break;
+        }
+        case 3: { /* Previous chapter */
+            double bw = sz * 0.30;
+            double bh = sz * 1.45;
+            cairo_rectangle(cr, cx - sz * 0.85, cy - bh * 0.5, bw, bh);
+            cairo_fill(cr);
+            fill_triangle(cr,
+                          cx - sz * 0.42, cy,
+                          cx + sz * 0.85, cy - sz * 0.72,
+                          cx + sz * 0.85, cy + sz * 0.72);
+            break;
+        }
+        case 4: { /* Next chapter */
+            double bw = sz * 0.30;
+            double bh = sz * 1.45;
+            cairo_rectangle(cr, cx + sz * 0.55, cy - bh * 0.5, bw, bh);
+            cairo_fill(cr);
+            fill_triangle(cr,
+                          cx + sz * 0.42, cy,
+                          cx - sz * 0.85, cy - sz * 0.72,
+                          cx - sz * 0.85, cy + sz * 0.72);
+            break;
+        }
+        case 5: /* Up triangle */
+            fill_triangle(cr,
+                          cx, cy - sz * 0.58,
+                          cx + sz * 0.74, cy + sz * 0.56,
+                          cx - sz * 0.74, cy + sz * 0.56);
+            break;
+        case 6: /* Down triangle */
+            fill_triangle(cr,
+                          cx, cy + sz * 0.58,
+                          cx + sz * 0.74, cy - sz * 0.56,
+                          cx - sz * 0.74, cy - sz * 0.56);
+            break;
+        case 7: /* Left triangle */
+            fill_triangle(cr,
+                          cx - sz * 0.58, cy,
+                          cx + sz * 0.56, cy - sz * 0.74,
+                          cx + sz * 0.56, cy + sz * 0.74);
+            break;
+        case 8: /* Right triangle */
+            fill_triangle(cr,
+                          cx + sz * 0.58, cy,
+                          cx - sz * 0.56, cy - sz * 0.74,
+                          cx - sz * 0.56, cy + sz * 0.74);
+            break;
+        case 9: /* Speaker unmuted */
+            fill_speaker(cr, cx, cy, sz);
+            cairo_set_line_width(cr, fmax(1.4, sz * 0.22));
+            cairo_set_line_cap(cr, CAIRO_LINE_CAP_ROUND);
+            cairo_new_sub_path(cr);
+            cairo_arc(cr, cx + sz * 0.05, cy, sz * 0.46, -0.78, 0.78);
+            cairo_new_sub_path(cr);
+            cairo_arc(cr, cx + sz * 0.05, cy, sz * 0.86, -0.78, 0.78);
+            cairo_stroke(cr);
+            break;
+        case 10: { /* Speaker muted */
+            fill_speaker(cr, cx, cy, sz);
+            double xc = cx + sz * 0.62;
+            double xr = sz * 0.34;
+            cairo_set_line_width(cr, fmax(1.5, sz * 0.24));
+            cairo_set_line_cap(cr, CAIRO_LINE_CAP_ROUND);
+            cairo_move_to(cr, xc - xr, cy - xr);
+            cairo_line_to(cr, xc + xr, cy + xr);
+            cairo_move_to(cr, xc + xr, cy - xr);
+            cairo_line_to(cr, xc - xr, cy + xr);
+            cairo_stroke(cr);
+            break;
+        }
+        default:
+            break;
+    }
     cairo_restore(cr);
 }
 

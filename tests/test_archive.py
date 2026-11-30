@@ -217,6 +217,71 @@ def test_mounted_disc_drive(tmp: str) -> None:
     assert find("/media/trox/IMAGE") == ""  # a mounted image file: read as files
     assert find("/home/trox/rips/MOVIE") == ""
     assert tinydvd_library.optical_device_for("/media/trox/A Disc", mounts, platform="darwin") == ""
+
+    darwin_mounts = (
+        "/dev/disk3s5 on / (apfs, local, journaled, nobrowse, root data)\n"
+        "/dev/disk4 on /Volumes/MY_DVD (udf, local, nodev, nosuid, read-only, noowners)\n"
+        "/dev/disk5 on /Volumes/MY_ISO (udf, local, nodev, nosuid, read-only)\n"
+        "/dev/disk6 on /Volumes/FLASH (exfat, local, nodev, nosuid)\n"
+        "/dev/disk7s1 on /Volumes/SLICE_DVD (udf, local, nodev, nosuid, read-only)\n"
+    )
+    diskinfo = {
+        "/dev/disk4": {
+            "OpticalDeviceType": "DVD-ROM",
+            "OpticalMediaType": "DVD-ROM",
+            "BusProtocol": "USB",
+            "VirtualOrPhysical": "Physical",
+        },
+        "/dev/disk5": {
+            "OpticalDeviceType": "DVD-ROM",
+            "BusProtocol": "Disk Image",
+            "VirtualOrPhysical": "Virtual",
+        },
+        "/dev/disk6": {"BusProtocol": "USB", "VirtualOrPhysical": "Physical"},
+        "/dev/disk7s1": {"OpticalMediaType": "DVD-R", "BusProtocol": "USB", "VirtualOrPhysical": "Physical"},
+    }
+    info_cb = lambda d: diskinfo.get(d, {})  # noqa: E731
+    find_mac = lambda p: tinydvd_library.optical_device_for(  # noqa: E731
+        p, platform="darwin", darwin_mounts=darwin_mounts, darwin_diskinfo=info_cb
+    )
+    assert find_mac("/Volumes/MY_DVD") == "/dev/rdisk4"
+    assert find_mac("/Volumes/MY_DVD/VIDEO_TS") == "/dev/rdisk4"
+    assert find_mac("/Volumes/MY_DVD2") == ""
+    assert find_mac("/Volumes/MY_ISO") == ""  # mounted .iso disk image must be ignored
+    assert find_mac("/Volumes/FLASH") == ""
+    assert find_mac("/Volumes/SLICE_DVD") == "/dev/rdisk7"
+    assert tinydvd_library.mount_point_of("/dev/disk4", platform="darwin", darwin_mounts=darwin_mounts) == "/Volumes/MY_DVD"
+    assert tinydvd_library.mount_point_of("/dev/rdisk4", platform="darwin", darwin_mounts=darwin_mounts) == "/Volumes/MY_DVD"
+    assert tinydvd_library.mount_point_of("/dev/rdisk7", platform="darwin", darwin_mounts=darwin_mounts) == "/Volumes/SLICE_DVD"
+    assert tinydvd_library.mount_point_of("/dev/rdisk9", platform="darwin", darwin_mounts=darwin_mounts) == ""
+
+    def_src, def_title = tinydvd_library.detect_default_source(
+        platform="darwin",
+        darwin_mounts=darwin_mounts,
+        darwin_diskinfo=info_cb,
+        volumes_dir="",
+    )
+    assert def_src == "/Volumes/MY_DVD" and def_title == tinydvd_library.import_output_stem("/Volumes/MY_DVD")
+
+    synth_vols = os.path.join(tmp, "Volumes")
+    os.makedirs(os.path.join(synth_vols, "DISC_FOLDER", "VIDEO_TS"), exist_ok=True)
+    with open(os.path.join(synth_vols, "DISC_FOLDER", "VIDEO_TS", "VIDEO_TS.IFO"), "wb") as f:
+        f.write(b"DVDVIDEO-VMG")
+    assert tinydvd_library.detect_default_source(
+        platform="darwin",
+        darwin_mounts="/dev/disk3s5 on / (apfs, local)\n",
+        darwin_diskinfo=lambda _d: {},
+        volumes_dir=synth_vols,
+    ) == (
+        os.path.join(synth_vols, "DISC_FOLDER"),
+        tinydvd_library.import_output_stem(os.path.join(synth_vols, "DISC_FOLDER")),
+    )
+    assert tinydvd_library.detect_default_source(
+        platform="darwin",
+        darwin_mounts="/dev/disk3s5 on / (apfs, local)\n",
+        darwin_diskinfo=lambda _d: {},
+        volumes_dir="",
+    ) == ("", "")
     print("  - Mounted discs are ripped from their drive: OK")
 
     # A drive is named after its disc's label, not the drive ("sr0")

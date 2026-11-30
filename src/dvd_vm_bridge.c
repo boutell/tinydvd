@@ -32,6 +32,7 @@ typedef enum {
     ACT_MENU,
     ACT_ESCAPE,
     ACT_TOGGLE_PAUSE,
+    ACT_PAUSE_ONLY,
     ACT_SEEK_REL,
     ACT_SEEK_FRAC,
     ACT_SEEK_ABS,
@@ -1601,8 +1602,10 @@ static bool process_pending_user_action(dvd_vm_bridge_t *b) {
         return false;
     }
 
-    if (act == ACT_TOGGLE_PAUSE) {
-        if (b->has_active_hli && b->active_hli.hl_gi.btn_ns > 0) {
+    if (act == ACT_TOGGLE_PAUSE || act == ACT_PAUSE_ONLY) {
+        if (act == ACT_TOGGLE_PAUSE &&
+            b->has_active_hli && b->active_hli.hl_gi.btn_ns > 0 &&
+            b->domain != DVD_DOMAIN_VTSTT) {
             act = ACT_ACTIVATE;
         } else {
             b->user_paused = !b->user_paused;
@@ -2309,6 +2312,7 @@ bool dvd_vm_bridge_escape(dvd_vm_bridge_t *b) {
 }
 
 void dvd_vm_bridge_toggle_pause(dvd_vm_bridge_t *b)              { queue_action(b, ACT_TOGGLE_PAUSE, 0, 0); }
+void dvd_vm_bridge_toggle_pause_only(dvd_vm_bridge_t *b)         { queue_action(b, ACT_PAUSE_ONLY, 0, 0); }
 void dvd_vm_bridge_seek_relative(dvd_vm_bridge_t *b, int delta_seconds) {
     queue_action(b, ACT_SEEK_REL, delta_seconds, 0);
 }

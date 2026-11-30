@@ -89,6 +89,7 @@ bool dvd_vm_bridge_escape(dvd_vm_bridge_t *bridge);
  * Timeline navigation, pause, and Closed Caption / Subtitle / Audio track controls.
  */
 void dvd_vm_bridge_toggle_pause(dvd_vm_bridge_t *bridge);
+void dvd_vm_bridge_toggle_pause_only(dvd_vm_bridge_t *bridge);
 void dvd_vm_bridge_seek_relative(dvd_vm_bridge_t *bridge, int delta_seconds);
 void dvd_vm_bridge_seek_fraction(dvd_vm_bridge_t *bridge, double fraction_0_to_1);
 /* To a time in the current video file, in seconds (clamped to the current title) */

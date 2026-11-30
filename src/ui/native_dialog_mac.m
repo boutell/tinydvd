@@ -18,6 +18,7 @@ bool native_dialog_choose_source(bool choose_iso_only, const char *initial_path,
         [panel setMessage:@"Choose a DVD folder (VIDEO_TS / backup), mounted disc, or .iso file"];
         [panel setPrompt:@"Select"];
 
+        BOOL setDir = NO;
         if (initial_path && initial_path[0]) {
             NSString *initStr = [NSString stringWithUTF8String:initial_path];
             if (initStr) {
@@ -26,7 +27,14 @@ bool native_dialog_choose_source(bool choose_iso_only, const char *initial_path,
                     NSURL *dirURL = isDir ? [NSURL fileURLWithPath:initStr]
                                           : [[NSURL fileURLWithPath:initStr] URLByDeletingLastPathComponent];
                     [panel setDirectoryURL:dirURL];
+                    setDir = YES;
                 }
+            }
+        }
+        if (!setDir) {
+            BOOL volsIsDir = NO;
+            if ([[NSFileManager defaultManager] fileExistsAtPath:@"/Volumes" isDirectory:&volsIsDir] && volsIsDir) {
+                [panel setDirectoryURL:[NSURL fileURLWithPath:@"/Volumes"]];
             }
         }
 

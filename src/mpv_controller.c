@@ -97,6 +97,10 @@ struct mpv_controller {
     atomic_int pending_aid;
     /* Display aspect of the current video (width / height) x 10000, 0 if unknown */
     atomic_int display_aspect_e4;
+    /* Current file duration in milliseconds, 0 if unknown */
+    atomic_llong duration_ms;
+    /* Current mute flag tracked via mpv property observation */
+    atomic_bool muted;
 };
 
 static void send_aid_property_internal(mpv_handle *mpv, int aid) {
@@ -140,6 +144,7 @@ static int mpv_op_load_file(void *ctx, const char *video_path, const char *subfi
         fprintf(stderr, "[mpv_controller] Couldn't set the audio files: %s\n", mpv_error_string(err));
     }
 
+    atomic_store(&ctrl->duration_ms, 0);
     const char *args[] = {"loadfile", video_path, "replace", NULL};
     err = mpv_command_async(ctrl->mpv, 0, args);
     if (err < 0) {
@@ -227,6 +232,8 @@ mpv_controller_t *mpv_controller_init(void *(*get_proc_address)(void *, const ch
     atomic_init(&ctrl->needs_render, false);
     atomic_init(&ctrl->pending_aid, 1);
     atomic_init(&ctrl->display_aspect_e4, 0);
+    atomic_init(&ctrl->duration_ms, 0);
+    atomic_init(&ctrl->muted, false);
 
     ctrl->mpv = mpv_create();
     if (!ctrl->mpv) {
@@ -260,6 +267,8 @@ mpv_controller_t *mpv_controller_init(void *(*get_proc_address)(void *, const ch
     mpv_observe_property(ctrl->mpv, 2, "pause", MPV_FORMAT_FLAG);
     mpv_observe_property(ctrl->mpv, 3, "video-params/aspect", MPV_FORMAT_DOUBLE);
     mpv_observe_property(ctrl->mpv, 4, "eof-reached", MPV_FORMAT_FLAG);
+    mpv_observe_property(ctrl->mpv, 5, "duration", MPV_FORMAT_DOUBLE);
+    mpv_observe_property(ctrl->mpv, 6, "mute", MPV_FORMAT_FLAG);
 
     /* Register the tdvd:// protocol, which reads a byte range of a .tdvd file in place */
     mpv_stream_cb_add_ro(ctrl->mpv, "tdvd", ctrl, tdvd_stream_open);
@@ -340,7 +349,18 @@ void mpv_controller_poll_events(mpv_controller_t *ctrl) {
             player_adapter_notify_seek_completed(a, 0, -1);
         } else if (event->event_id == MPV_EVENT_PROPERTY_CHANGE) {
             mpv_event_property *prop = (mpv_event_property *)event->data;
-            if (!prop || !prop->name || !prop->data) continue;
+            if (!prop || !prop->name) continue;
+            if (strcmp(prop->name, "duration") == 0) {
+                if (prop->format == MPV_FORMAT_DOUBLE && prop->data) {
+                    double dur = *(double *)prop->data;
+                    atomic_store(&ctrl->duration_ms,
+                                 (dur > 0.0 && dur < 1e7) ? (long long)(dur * 1000.0 + 0.5) : 0);
+                } else if (prop->format == MPV_FORMAT_NONE) {
+                    atomic_store(&ctrl->duration_ms, 0);
+                }
+                continue;
+            }
+            if (!prop->data) continue;
             if (strcmp(prop->name, "time-pos") == 0 && prop->format == MPV_FORMAT_DOUBLE) {
                 double sec = *(double *)prop->data;
                 if (sec < 0.0) sec = 0.0;
@@ -356,6 +376,8 @@ void mpv_controller_poll_events(mpv_controller_t *ctrl) {
                 if (aspect > 0.5 && aspect < 4.0) {
                     atomic_store(&ctrl->display_aspect_e4, (int)(aspect * 10000.0 + 0.5));
                 }
+            } else if (strcmp(prop->name, "mute") == 0 && prop->format == MPV_FORMAT_FLAG) {
+                atomic_store(&ctrl->muted, *(int *)prop->data != 0);
             }
         }
     }
@@ -375,6 +397,22 @@ bool mpv_controller_needs_render(mpv_controller_t *ctrl) {
 float mpv_controller_get_display_aspect(mpv_controller_t *ctrl) {
     int e4 = ctrl ? atomic_load(&ctrl->display_aspect_e4) : 0;
     return e4 > 0 ? (float)e4 / 10000.0f : 16.0f / 9.0f;
+}
+
+double mpv_controller_get_duration(mpv_controller_t *ctrl) {
+    return ctrl ? (double)atomic_load(&ctrl->duration_ms) / 1000.0 : 0.0;
+}
+
+bool mpv_controller_is_muted(mpv_controller_t *ctrl) {
+    return ctrl ? atomic_load(&ctrl->muted) : false;
+}
+
+void mpv_controller_set_muted(mpv_controller_t *ctrl, bool muted) {
+    if (!ctrl || !ctrl->mpv) return;
+    atomic_store(&ctrl->muted, muted);
+    int m = muted ? 1 : 0;
+    mpv_set_property_async(ctrl->mpv, 0, "mute", MPV_FORMAT_FLAG, &m);
+    mpv_op_osd_message(ctrl, muted ? "Muted" : "Unmuted");
 }
 
 mpv_handle *mpv_controller_get_handle(mpv_controller_t *ctrl) {

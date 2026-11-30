@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import ctypes
 from dataclasses import dataclass
+import math
 import os
 import shutil
 import struct
@@ -63,6 +64,7 @@ SDLK_c = ord("c")
 SDLK_f = ord("f")
 SDLK_m = ord("m")
 SDLK_q = ord("q")
+SDLK_r = ord("r")
 SDLK_s = ord("s")
 SDLK_u = ord("u")
 SDLK_v = ord("v")
@@ -99,9 +101,9 @@ PLAYER_KEYS = [
     ((SDLK_m,), False, b"menu", 0.0),
 ]
 
-# Help for the keys above, shown by `tinydvd --help`. Keep the two in step.
+# Help for the keys above, shown by `tinydvd --help` and `?` in the player.
 PLAYER_KEY_HELP = [
-    ("Arrow keys", "In a menu: move between buttons"),
+    ("Arrow keys", "In a menu or interactive title: navigate buttons"),
     ("Left / Right", "In a title: seek -10s / +10s"),
     ("Shift + Left / Right", "Seek -60s / +60s"),
     ("Down / Up", "In a title: seek -60s / +60s"),
@@ -109,14 +111,41 @@ PLAYER_KEY_HELP = [
     ("[ / ] or PgUp / PgDn", "Previous / next chapter"),
     ("0 - 9", "Jump to 0% - 90% of the title"),
     ("Enter / mouse click", "Activate the selected menu button"),
-    ("Space", "Toggle pause"),
+    ("Space", "Toggle pause (or activate DVD menu button)"),
     ("C / S", "Cycle subtitles and closed captions"),
     ("A", "Cycle audio tracks"),
     ("M", "Go to the disc's root menu"),
     ("Escape", "Go up a menu level, or back to the library"),
+    ("R", "Toggle on-screen remote"),
+    ("?", "Toggle keyboard shortcuts"),
     ("F", "Toggle fullscreen"),
     ("Q", "Quit"),
 ]
+
+
+ICON_PLAY = 1
+ICON_PAUSE = 2
+ICON_PREV_CHAPTER = 3
+ICON_NEXT_CHAPTER = 4
+ICON_ARROW_UP = 5
+ICON_ARROW_DOWN = 6
+ICON_ARROW_LEFT = 7
+ICON_ARROW_RIGHT = 8
+ICON_VOLUME_ON = 9
+ICON_VOLUME_MUTED = 10
+
+
+def format_playback_time(sec: float) -> str:
+    """Format playback seconds as MM:SS or HH:MM:SS."""
+    if not sec or not math.isfinite(sec) or sec <= 0.0:
+        return "00:00"
+    whole = int(sec)
+    s = whole % 60
+    m = (whole // 60) % 60
+    h = whole // 3600
+    if h > 0:
+        return f"{h:02d}:{m:02d}:{s:02d}"
+    return f"{m:02d}:{s:02d}"
 
 
 def player_key_action(sym: int, mod: int) -> tuple[bytes, float] | None:
@@ -452,6 +481,7 @@ class TinyDVDDesktopUI:
 
         self.import_modal_open = False
         self.import_prefilled = False
+        self.last_prefilled_source = ""
         self.import_title_hint = ""
         # A TinyDVD already has the name this import would take: the user
         # is being asked whether to replace it (its file name) or keep both
@@ -471,6 +501,46 @@ class TinyDVDDesktopUI:
         self.r_open_import = Rect()
         self.r_empty_import = Rect()
         self.r_back_lib = Rect()
+        self.r_hud_shortcuts = Rect()
+        self.r_hud_progress = Rect()
+        self.r_hud_progress_hit = Rect()
+        self.r_hud_play_pause = Rect()
+        self.r_hud_prev_chap = Rect()
+        self.r_hud_next_chap = Rect()
+        self.r_hud_menu = Rect()
+        self.r_hud_esc = Rect()
+        self.r_hud_remote = Rect()
+        self.r_hud_subs = Rect()
+        self.r_hud_audio = Rect()
+        self.r_hud_mute = Rect()
+        self.r_hud_fullscreen = Rect()
+        self.r_remote_box = Rect()
+        self.r_pad_up = Rect()
+        self.r_pad_down = Rect()
+        self.r_pad_left = Rect()
+        self.r_pad_right = Rect()
+        self.r_pad_ok = Rect()
+        self.r_pad_menu = Rect()
+        self.r_pad_esc = Rect()
+        self.r_shortcuts_box = Rect()
+        self.r_shortcuts_close = Rect()
+
+        self.remote_open = False
+        self.shortcuts_open = False
+        self.is_fullscreen = False
+        self.is_muted = False
+        self.last_remote_open = False
+        self.last_shortcuts_open = False
+        self.playback_pos = 0.0
+        self.playback_dur = 0.0
+        self.playback_paused = False
+        self.playback_loaded = False
+        self.pressed_hud_id = ""
+        self.pending_toggle_fullscreen = False
+        self._was_over_player_chrome = False
+        self._layout_key: tuple[int, int, bool] | None = None
+        self._last_hud_state_key: tuple | None = None
+        self._last_hud_clock_ms = 0
 
         self.r_modal_box = Rect()
         self.r_modal_close = Rect()
@@ -545,9 +615,13 @@ class TinyDVDDesktopUI:
         active = st["active"]
         if not active:
             def_src, def_title = detect_default_source()
-            if not self.import_prefilled and not self.tf_source.text and def_src:
+            cur = self.tf_source.text
+            if (not cur or cur == self.last_prefilled_source) and cur != def_src:
                 self.tf_source.set_text(def_src)
-                self.import_prefilled = True
+                self.last_prefilled_source = def_src
+            elif cur == def_src and def_src:
+                self.last_prefilled_source = def_src
+            self.import_prefilled = bool(def_src)
             # The title the disc's label suggests is only shown, never put in
             # the field: a title in the field names the import, and would
             # still be there for the next disc
@@ -614,8 +688,107 @@ class TinyDVDDesktopUI:
         self.copy_log_feedback_ms = 1 if now == 0 else now
         self.dirty = True
 
-    def _active_textfield(self) -> TextField | None:
+    def on_enter_player_view(self) -> None:
+        self.focus = FOCUS_NONE
+        self.dragging_tf = False
+        self.shortcuts_open = False
+        self.pressed_hud_id = ""
+        self.pending_toggle_fullscreen = False
+        self.playback_pos = 0.0
+        self.playback_dur = 0.0
+        self.playback_paused = False
+        self.playback_loaded = False
+        self._last_hud_state_key = None
+        self._was_over_player_chrome = False
+        self._layout_key = None
+        self.dirty = True
+
+    def on_leave_player_view(self) -> None:
+        self.shortcuts_open = False
+        self.remote_open = False
+        self.pressed_hud_id = ""
+        self.pending_toggle_fullscreen = False
+        self.playback_pos = 0.0
+        self.playback_dur = 0.0
+        self.playback_paused = False
+        self.playback_loaded = False
+        self._last_hud_state_key = None
+        self._was_over_player_chrome = False
+        self._layout_key = None
+        self.dirty = True
+
+    def consume_toggle_fullscreen(self) -> bool:
+        if not self.pending_toggle_fullscreen:
+            return False
+        self.pending_toggle_fullscreen = False
+        return True
+
+    def _dispatch_player_action(self, action: bytes, darg: float = 0.0) -> int:
+        if self.ctx is None:
+            return 0
+        return int(self.core.lib.tdvd_desktop_vm_action(self.ctx, action, 0, 0, float(darg)))
+
+    def update_playback_state(
+        self,
+        pos: float,
+        dur: float,
+        paused: bool,
+        is_fullscreen: bool,
+        bars_visible: bool,
+        now_ms: int,
+        muted: bool | None = None,
+    ) -> None:
+        self.playback_pos = max(0.0, float(pos))
+        self.playback_dur = max(0.0, float(dur))
+        self.playback_paused = bool(paused)
+        self.is_fullscreen = bool(is_fullscreen)
+        if muted is not None:
+            self.is_muted = bool(muted)
+        self.playback_loaded = self.playback_dur > 0.0 or self.playback_pos > 0.0 or self.playback_paused
+
+        # Re-render HUD only when visible controls/time/progress change noticeably.
+        frac_bucket = int((min(1.0, self.playback_pos / self.playback_dur)) * 500) if self.playback_dur > 0.0 else 0
+        state_key = (
+            int(self.playback_pos),
+            int(self.playback_dur),
+            frac_bucket,
+            self.playback_paused,
+            self.is_fullscreen,
+            self.is_muted,
+        )
+        if state_key != self._last_hud_state_key:
+            self._last_hud_state_key = state_key
+            if bars_visible and (
+                now_ms - self._last_hud_clock_ms >= 200
+                or self.playback_paused
+            ):
+                self._last_hud_clock_ms = now_ms
+                self.dirty = True
+
+    def _seek_to_progress_x(self, mx: float) -> None:
+        if self.playback_dur <= 0.0 or self.r_hud_progress.w <= 0.0:
+            return
+        frac = max(0.0, min(1.0, (mx - self.r_hud_progress.x) / self.r_hud_progress.w))
+        target = frac * self.playback_dur
+        self.playback_pos = target
+        self._dispatch_player_action(b"seek_abs", target)
+        self.dirty = True
+
+    def is_point_over_player_chrome(
+        self, mx: float, my: float, win_w: int, win_h: int, bars_visible: bool
+    ) -> bool:
+        if self.shortcuts_open or self.import_modal_open:
+            return True
+        if bars_visible and (my < 60.0 or my >= float(win_h) - 92.0):
+            return True
+        if self.remote_open and self.r_remote_box.contains(mx, my):
+            return True
+        return False
+
+    def _active_textfield(self, in_player_view: bool = False) -> TextField | None:
         if self.focus == FOCUS_SEARCH:
+            if in_player_view or self.import_modal_open:
+                return None
             return self.tf_search
         if self.focus == FOCUS_MODAL_SOURCE:
             return self.tf_source
@@ -664,11 +837,35 @@ class TinyDVDDesktopUI:
         self.dirty = True
 
     def compute_layout_rects(self, win_w: int, win_h: int, in_player_view: bool) -> None:
+        self._layout_key = (win_w, win_h, in_player_view)
         self.r_search = Rect()
         self.r_search_clear = Rect()
         self.r_open_import = Rect()
         self.r_empty_import = Rect()
         self.r_back_lib = Rect()
+        self.r_hud_shortcuts = Rect()
+        self.r_hud_progress = Rect()
+        self.r_hud_progress_hit = Rect()
+        self.r_hud_play_pause = Rect()
+        self.r_hud_prev_chap = Rect()
+        self.r_hud_next_chap = Rect()
+        self.r_hud_menu = Rect()
+        self.r_hud_esc = Rect()
+        self.r_hud_remote = Rect()
+        self.r_hud_subs = Rect()
+        self.r_hud_audio = Rect()
+        self.r_hud_mute = Rect()
+        self.r_hud_fullscreen = Rect()
+        self.r_remote_box = Rect()
+        self.r_pad_up = Rect()
+        self.r_pad_down = Rect()
+        self.r_pad_left = Rect()
+        self.r_pad_right = Rect()
+        self.r_pad_ok = Rect()
+        self.r_pad_menu = Rect()
+        self.r_pad_esc = Rect()
+        self.r_shortcuts_box = Rect()
+        self.r_shortcuts_close = Rect()
         self.r_modal_box = Rect()
         self.r_modal_close = Rect()
         self.r_modal_source = Rect()
@@ -686,6 +883,69 @@ class TinyDVDDesktopUI:
 
         if in_player_view:
             self.r_back_lib = Rect(16.0, 12.0, 108.0, 34.0)
+            self.r_hud_shortcuts = Rect(float(win_w) - 50.0, 12.0, 34.0, 34.0)
+
+            prog_w = max(80.0, float(win_w) - 40.0)
+            self.r_hud_progress = Rect(20.0, float(win_h) - 68.0, prog_w, 6.0)
+            self.r_hud_progress_hit = Rect(20.0, float(win_h) - 76.0, prog_w, 22.0)
+
+            bar_y = float(win_h) - 48.0
+            btn_h = 34.0
+            gap = 8.0
+            lx = 20.0
+            for attr, bw in (
+                ("r_hud_play_pause", 36.0),
+                ("r_hud_prev_chap", 36.0),
+                ("r_hud_next_chap", 36.0),
+                ("r_hud_menu", 58.0),
+                ("r_hud_esc", 50.0),
+            ):
+                setattr(self, attr, Rect(lx, bar_y, bw, btn_h))
+                lx += bw + gap
+
+            rx_btn = float(win_w) - 20.0
+            for attr, bw in (
+                ("r_hud_fullscreen", 40.0),
+                ("r_hud_mute", 36.0),
+                ("r_hud_audio", 60.0),
+                ("r_hud_subs", 44.0),
+                ("r_hud_remote", 74.0),
+            ):
+                rx_btn -= bw
+                setattr(self, attr, Rect(rx_btn, bar_y, bw, btn_h))
+                rx_btn -= gap
+
+            if self.remote_open:
+                rw, rh = 178.0, 220.0
+                rm_x = max(12.0, float(win_w) - 20.0 - rw)
+                rm_y = max(64.0, float(win_h) - 92.0 - rh)
+                self.r_remote_box = Rect(rm_x, rm_y, rw, rh)
+                bsz = 46.0
+                bgap = 6.0
+                gx = rm_x + 14.0
+                gy = rm_y + 14.0
+                step = bsz + bgap
+                self.r_pad_up = Rect(gx + step, gy, bsz, bsz)
+                self.r_pad_left = Rect(gx, gy + step, bsz, bsz)
+                self.r_pad_ok = Rect(gx + step, gy + step, bsz, bsz)
+                self.r_pad_right = Rect(gx + 2.0 * step, gy + step, bsz, bsz)
+                self.r_pad_down = Rect(gx + step, gy + 2.0 * step, bsz, bsz)
+                ay = rm_y + 174.0
+                self.r_pad_menu = Rect(rm_x + 14.0, ay, 71.0, 32.0)
+                self.r_pad_esc = Rect(rm_x + 14.0 + 79.0, ay, 71.0, 32.0)
+
+            if self.shortcuts_open:
+                if win_w >= 720:
+                    mw = min(740.0, float(win_w) - 40.0)
+                    rows = (len(PLAYER_KEY_HELP) + 1) // 2
+                    mh = min(float(rows) * 28.0 + 74.0, float(win_h) - 32.0)
+                else:
+                    mw = min(460.0, float(win_w) - 32.0)
+                    mh = min(float(len(PLAYER_KEY_HELP)) * 23.0 + 74.0, float(win_h) - 32.0)
+                sx = (float(win_w) - mw) * 0.5
+                sy = (float(win_h) - mh) * 0.5
+                self.r_shortcuts_box = Rect(sx, sy, mw, mh)
+                self.r_shortcuts_close = Rect(sx + mw - 44.0, sy + 16.0, 28.0, 28.0)
         else:
             btn_w = 138.0
             self.r_open_import = Rect(float(win_w) - 24.0 - btn_w, 18.0, btn_w, 36.0)
@@ -1208,33 +1468,278 @@ class TinyDVDDesktopUI:
             (not self.import_modal_open) and self.r_open_import.contains(self.mouse_x, self.mouse_y),
         )
 
-    def _render_player_hud(self, win_w: int, current_movie_title: str) -> None:
-        self.core.lib.tdvd_canvas_linear_gradient_rect(
-            self.ctx, 0.0, 0.0, float(win_w), 68.0,
-            0.0, 0.0, 0.0, 0.82,
-            0.0, 0.0, 0.0, 0.0,
+    def _draw_hud_icon_btn(
+        self,
+        r: Rect,
+        icon_id: int,
+        icon_sz: float,
+        primary: bool,
+        pressed: bool,
+        hovered: bool,
+    ) -> None:
+        active = primary or pressed
+        self._draw_button(r, "", active, False, hovered)
+        fg = (0.043, 0.047, 0.063, 1.0) if active else (1.0, 1.0, 1.0, 0.96)
+        self.core.lib.tdvd_canvas_player_icon(
+            self.ctx, icon_id, r.x + r.w * 0.5, r.y + r.h * 0.5, icon_sz, *fg
+        )
+
+    def _render_virtual_remote(self) -> None:
+        b = self.r_remote_box
+        if b.w <= 0.0 or b.h <= 0.0:
+            return
+        hov_blocked = self.import_modal_open or self.shortcuts_open
+        self.core.lib.tdvd_canvas_rounded_rect(
+            self.ctx, b.x, b.y, b.w, b.h, 18.0, 0,
+            0.078, 0.094, 0.118, 0.88, 1.0, 1.0, 1.0, 1.0, 0.16,
+        )
+
+        for r, hud_id, icon_id in (
+            (self.r_pad_up, "pad_up", ICON_ARROW_UP),
+            (self.r_pad_down, "pad_down", ICON_ARROW_DOWN),
+            (self.r_pad_left, "pad_left", ICON_ARROW_LEFT),
+            (self.r_pad_right, "pad_right", ICON_ARROW_RIGHT),
+        ):
+            hov = (not hov_blocked) and r.contains(self.mouse_x, self.mouse_y)
+            self._draw_hud_icon_btn(r, icon_id, 6.5, False, self.pressed_hud_id == hud_id, hov)
+
+        ok_r = self.r_pad_ok
+        ok_hov = (not hov_blocked) and ok_r.contains(self.mouse_x, self.mouse_y)
+        ok_pressed = self.pressed_hud_id == "pad_ok"
+        if ok_pressed:
+            ok_fill = (0.40, 0.99, 0.95, 1.0)
+            ok_stroke = (0.40, 0.99, 0.95, 1.0)
+            ok_txt = (0.043, 0.047, 0.063, 1.0)
+        elif ok_hov:
+            ok_fill = (0.34, 0.80, 0.78, 0.95)
+            ok_stroke = (0.40, 0.99, 0.95, 0.95)
+            ok_txt = (1.0, 1.0, 1.0, 1.0)
+        else:
+            ok_fill = (0.271, 0.635, 0.620, 0.92)
+            ok_stroke = (1.0, 1.0, 1.0, 0.20)
+            ok_txt = (1.0, 1.0, 1.0, 1.0)
+        self.core.lib.tdvd_canvas_rounded_rect(
+            self.ctx, ok_r.x, ok_r.y, ok_r.w, ok_r.h, 8.0, 0, *ok_fill, 1.0, *ok_stroke
+        )
+        self._draw_text(
+            "OK", ok_r.x, ok_r.y + ok_r.h * 0.5, ok_r.w, 1, 13.5, True, False, ok_txt, ALIGN_CENTER, vcenter=True
+        )
+
+        for r, hud_id, lbl in (
+            (self.r_pad_menu, "pad_menu", "Menu"),
+            (self.r_pad_esc, "pad_esc", "Esc"),
+        ):
+            hov = (not hov_blocked) and r.contains(self.mouse_x, self.mouse_y)
+            self._draw_button(r, lbl, self.pressed_hud_id == hud_id, False, hov)
+
+    def _render_shortcuts_modal(self, win_w: int, win_h: int) -> None:
+        self.core.lib.tdvd_canvas_rounded_rect(
+            self.ctx, 0.0, 0.0, float(win_w), float(win_h), 0.0, 0,
+            0.0, 0.0, 0.0, 0.74, 0.0, 0.0, 0.0, 0.0, 0.0,
+        )
+        b = self.r_shortcuts_box
+        self.core.lib.tdvd_canvas_rounded_rect(
+            self.ctx, b.x, b.y, b.w, b.h, 12.0, 0,
+            0.122, 0.157, 0.200, 0.98, 1.2, 1.0, 1.0, 1.0, 0.22,
+        )
+        title_cy = self.r_shortcuts_close.y + self.r_shortcuts_close.h * 0.5
+        self._draw_text(
+            "Keyboard Shortcuts", b.x + 22.0, title_cy, b.w - 80.0, 1, 17.0, True, False,
+            (1.0, 1.0, 1.0, 1.0), ALIGN_LEFT, vcenter=True,
         )
         self._draw_button(
-            self.r_back_lib,
-            "← Library",
-            False,
-            False,
-            (not self.import_modal_open) and self.r_back_lib.contains(self.mouse_x, self.mouse_y),
+            self.r_shortcuts_close, "", False, False, self.r_shortcuts_close.contains(self.mouse_x, self.mouse_y)
         )
-        if current_movie_title:
-            self._draw_text(
-                current_movie_title,
-                138.0,
-                self.r_back_lib.y + self.r_back_lib.h * 0.5,
-                float(win_w) - 160.0,
-                1,
-                15.0,
-                True,
-                False,
-                (1.0, 1.0, 1.0, 0.95),
-                ALIGN_LEFT,
-                vcenter=True,
+        self.core.lib.tdvd_canvas_x_icon(
+            self.ctx,
+            self.r_shortcuts_close.x + self.r_shortcuts_close.w * 0.5,
+            title_cy,
+            4.5,
+            1.7,
+            1.0,
+            1.0,
+            1.0,
+            0.95,
+        )
+
+        two_col = win_w >= 720
+        inner_x = b.x + 22.0
+        inner_w = b.w - 44.0
+        start_y = b.y + 56.0
+        if two_col:
+            col_gap = 20.0
+            col_w = (inner_w - col_gap) * 0.5
+            rows = (len(PLAYER_KEY_HELP) + 1) // 2
+            badge_w = 132.0
+            row_h = min(28.0, max(20.0, (b.h - 70.0) / float(max(1, rows))))
+            for idx, (keys, desc) in enumerate(PLAYER_KEY_HELP):
+                col = idx // rows
+                row = idx % rows
+                rx = inner_x + col * (col_w + col_gap)
+                ry = start_y + row * row_h
+                self.core.lib.tdvd_canvas_rounded_rect(
+                    self.ctx, rx, ry + 1.0, badge_w, row_h - 5.0, 4.0, 0,
+                    0.043, 0.047, 0.063, 0.92, 1.0, 0.40, 0.99, 0.95, 0.25,
+                )
+                self._draw_text(
+                    keys, rx + 6.0, ry + (row_h - 3.0) * 0.5, badge_w - 12.0, 1, 11.0, True, True,
+                    (0.40, 0.99, 0.95, 1.0), ALIGN_CENTER, vcenter=True,
+                )
+                self._draw_text(
+                    desc, rx + badge_w + 10.0, ry + (row_h - 3.0) * 0.5, col_w - badge_w - 10.0,
+                    1, 11.5, False, False, (0.88, 0.90, 0.93, 0.95), ALIGN_LEFT, vcenter=True,
+                )
+        else:
+            badge_w = min(148.0, inner_w * 0.40)
+            row_h = min(23.0, max(16.0, (b.h - 68.0) / float(max(1, len(PLAYER_KEY_HELP)))))
+            for row, (keys, desc) in enumerate(PLAYER_KEY_HELP):
+                ry = start_y + row * row_h
+                self.core.lib.tdvd_canvas_rounded_rect(
+                    self.ctx, inner_x, ry + 1.0, badge_w, row_h - 4.0, 4.0, 0,
+                    0.043, 0.047, 0.063, 0.92, 1.0, 0.40, 0.99, 0.95, 0.25,
+                )
+                self._draw_text(
+                    keys, inner_x + 6.0, ry + (row_h - 2.0) * 0.5, badge_w - 12.0, 1, 10.5, True, True,
+                    (0.40, 0.99, 0.95, 1.0), ALIGN_CENTER, vcenter=True,
+                )
+                self._draw_text(
+                    desc, inner_x + badge_w + 10.0, ry + (row_h - 2.0) * 0.5, inner_w - badge_w - 10.0,
+                    1, 11.0, False, False, (0.88, 0.90, 0.93, 0.95), ALIGN_LEFT, vcenter=True,
+                )
+
+    def _render_player_hud(
+        self, win_w: int, win_h: int, current_movie_title: str, bars_visible: bool
+    ) -> None:
+        hov_blocked = self.import_modal_open or self.shortcuts_open
+        if bars_visible:
+            self.core.lib.tdvd_canvas_linear_gradient_rect(
+                self.ctx, 0.0, 0.0, float(win_w), 68.0,
+                0.0, 0.0, 0.0, 0.82,
+                0.0, 0.0, 0.0, 0.0,
             )
+            self._draw_button(
+                self.r_back_lib,
+                "← Library",
+                False,
+                False,
+                (not hov_blocked) and self.r_back_lib.contains(self.mouse_x, self.mouse_y),
+            )
+            title_w = max(40.0, self.r_hud_shortcuts.x - 150.0)
+            if current_movie_title:
+                self._draw_text(
+                    current_movie_title,
+                    138.0,
+                    self.r_back_lib.y + self.r_back_lib.h * 0.5,
+                    title_w,
+                    1,
+                    15.0,
+                    True,
+                    False,
+                    (1.0, 1.0, 1.0, 0.95),
+                    ALIGN_LEFT,
+                    vcenter=True,
+                )
+            self._draw_button(
+                self.r_hud_shortcuts,
+                "?",
+                self.shortcuts_open,
+                False,
+                (not self.import_modal_open) and self.r_hud_shortcuts.contains(self.mouse_x, self.mouse_y),
+            )
+
+            # Bottom gradient bar
+            bar_top = max(68.0, float(win_h) - 96.0)
+            self.core.lib.tdvd_canvas_linear_gradient_rect(
+                self.ctx, 0.0, bar_top, float(win_w), float(win_h) - bar_top,
+                0.0, 0.0, 0.0, 0.0,
+                0.0, 0.0, 0.0, 0.86,
+            )
+
+            # Seekable progress track
+            pr = self.r_hud_progress
+            prog_hov = (not hov_blocked) and self.r_hud_progress_hit.contains(self.mouse_x, self.mouse_y)
+            track_h = 8.0 if prog_hov else pr.h
+            track_y = pr.y - (track_h - pr.h) * 0.5
+            self.core.lib.tdvd_canvas_rounded_rect(
+                self.ctx, pr.x, track_y, pr.w, track_h, track_h * 0.5, 0,
+                1.0, 1.0, 1.0, 0.22, 0.0, 0.0, 0.0, 0.0, 0.0,
+            )
+            frac = min(1.0, max(0.0, self.playback_pos / self.playback_dur)) if self.playback_dur > 0.0 else 0.0
+            fill_w = pr.w * frac
+            if fill_w > 0.5:
+                self.core.lib.tdvd_canvas_rounded_rect(
+                    self.ctx, pr.x, track_y, max(track_h, fill_w), track_h, track_h * 0.5, 0,
+                    0.40, 0.99, 0.95, 0.95, 0.0, 0.0, 0.0, 0.0, 0.0,
+                )
+            if prog_hov and self.playback_dur > 0.0:
+                knob_r = 6.0
+                knob_x = max(pr.x, min(pr.x + pr.w - knob_r * 2.0, pr.x + fill_w - knob_r))
+                self.core.lib.tdvd_canvas_rounded_rect(
+                    self.ctx, knob_x, track_y + track_h * 0.5 - knob_r, knob_r * 2.0, knob_r * 2.0, knob_r, 0,
+                    0.40, 0.99, 0.95, 1.0, 1.2, 0.043, 0.047, 0.063, 0.9,
+                )
+
+            # Left transport / menu controls
+            pp_icon = ICON_PLAY if self.playback_paused else ICON_PAUSE
+            for r, hud_id, icon_id in (
+                (self.r_hud_play_pause, "play_pause", pp_icon),
+                (self.r_hud_prev_chap, "prev_chap", ICON_PREV_CHAPTER),
+                (self.r_hud_next_chap, "next_chap", ICON_NEXT_CHAPTER),
+            ):
+                hov = (not hov_blocked) and r.contains(self.mouse_x, self.mouse_y)
+                self._draw_hud_icon_btn(r, icon_id, 5.5, False, self.pressed_hud_id == hud_id, hov)
+
+            for r, hud_id, lbl in (
+                (self.r_hud_menu, "menu", "Menu"),
+                (self.r_hud_esc, "esc", "Esc"),
+            ):
+                hov = (not hov_blocked) and r.contains(self.mouse_x, self.mouse_y)
+                self._draw_button(r, lbl, self.pressed_hud_id == hud_id, False, hov)
+
+            time_x = self.r_hud_esc.x + self.r_hud_esc.w + 14.0
+            time_w = self.r_hud_remote.x - 10.0 - time_x
+            if time_w >= 86.0:
+                t_str = f"{format_playback_time(self.playback_pos)} / {format_playback_time(self.playback_dur)}"
+                self._draw_text(
+                    t_str, time_x, self.r_hud_esc.y + self.r_hud_esc.h * 0.5, time_w, 1, 12.5, False, True,
+                    (0.84, 0.87, 0.90, 0.92), ALIGN_LEFT, vcenter=True,
+                )
+
+            # Right controls
+            self._draw_button(
+                self.r_hud_remote,
+                "Remote",
+                self.remote_open,
+                False,
+                (not hov_blocked) and self.r_hud_remote.contains(self.mouse_x, self.mouse_y),
+            )
+            for r, hud_id, lbl in (
+                (self.r_hud_subs, "subs", "CC"),
+                (self.r_hud_audio, "audio", "Audio"),
+            ):
+                hov = (not hov_blocked) and r.contains(self.mouse_x, self.mouse_y)
+                self._draw_button(r, lbl, self.pressed_hud_id == hud_id, False, hov)
+
+            mute_r = self.r_hud_mute
+            mute_hov = (not hov_blocked) and mute_r.contains(self.mouse_x, self.mouse_y)
+            self._draw_hud_icon_btn(
+                mute_r,
+                ICON_VOLUME_MUTED if self.is_muted else ICON_VOLUME_ON,
+                6.0,
+                self.is_muted,
+                self.pressed_hud_id == "mute",
+                mute_hov,
+            )
+
+            fs_r = self.r_hud_fullscreen
+            fs_hov = (not hov_blocked) and fs_r.contains(self.mouse_x, self.mouse_y)
+            self._draw_button(fs_r, "[ ]", self.pressed_hud_id == "fullscreen", False, fs_hov or self.is_fullscreen)
+
+        if self.remote_open:
+            self._render_virtual_remote()
+
+        if self.shortcuts_open:
+            self._render_shortcuts_modal(win_w, win_h)
 
     def _render_import_modal(self, win_w: int, win_h: int) -> None:
         self.core.lib.tdvd_canvas_rounded_rect(
@@ -1279,11 +1784,21 @@ class TinyDVDDesktopUI:
         cur_y = b.y + 64.0
 
         if not active:
+            source_placeholder = (
+                "/Volumes/DISC_NAME or /path/to/DVD_FOLDER or movie.iso"
+                if sys.platform == "darwin"
+                else "/dev/sr0 or /path/to/DVD_FOLDER or movie.iso"
+            )
+            source_hint = (
+                "Mounted disc volume in /Volumes, DVD backup folder, or .iso file."
+                if sys.platform == "darwin"
+                else "Optical drive device, mounted disc volume, DVD backup folder, or .iso file."
+            )
             self._draw_text("DVD Drive or Source Path", ix, cur_y, iw, 1, 13.0, True, False, (1.0, 1.0, 1.0, 0.95), ALIGN_LEFT)
             self._draw_textfield(
                 self.r_modal_source,
                 self.tf_source,
-                "/dev/sr0 or /path/to/DVD_FOLDER or movie.iso",
+                source_placeholder,
                 self.focus == FOCUS_MODAL_SOURCE,
                 False,
                 12.0,
@@ -1305,7 +1820,7 @@ class TinyDVDDesktopUI:
                 )
 
             self._draw_text(
-                "Optical drive device, mounted disc volume, DVD backup folder, or .iso file.",
+                source_hint,
                 ix, self.r_modal_source.y + 40.0, iw, 1, 11.5, False, False, (0.53, 0.57, 0.69, 0.95), ALIGN_LEFT,
             )
             self._draw_text(
@@ -1490,6 +2005,8 @@ class TinyDVDDesktopUI:
             or win_h != self.last_win_h
             or in_player_view != self.last_player_view
             or hud_visible != self.last_hud_visible
+            or self.remote_open != self.last_remote_open
+            or self.shortcuts_open != self.last_shortcuts_open
             or draw_w != self.last_draw_w
             or draw_h != self.last_draw_h
         ):
@@ -1499,9 +2016,17 @@ class TinyDVDDesktopUI:
             self.last_draw_h = draw_h
             self.last_player_view = in_player_view
             self.last_hud_visible = hud_visible
+            self.last_remote_open = self.remote_open
+            self.last_shortcuts_open = self.shortcuts_open
             self.dirty = True
 
-        if in_player_view and not hud_visible and not self.import_modal_open:
+        if (
+            in_player_view
+            and not hud_visible
+            and not self.remote_open
+            and not self.shortcuts_open
+            and not self.import_modal_open
+        ):
             return
 
         if not self.dirty:
@@ -1514,12 +2039,34 @@ class TinyDVDDesktopUI:
         if self.core.lib.tdvd_canvas_begin(self.ctx, draw_w, draw_h, win_w, win_h):
             if not in_player_view:
                 self._render_library_view(win_w, win_h)
-            elif hud_visible:
-                self._render_player_hud(win_w, current_movie_title)
+            elif hud_visible or self.remote_open or self.shortcuts_open:
+                self._render_player_hud(win_w, win_h, current_movie_title, hud_visible)
             if self.import_modal_open:
                 self._render_import_modal(win_w, win_h)
             self.core.lib.tdvd_canvas_end(self.ctx)
         self.dirty = False
+
+    def _remote_button_actions(self) -> tuple[tuple[Rect, str, bytes], ...]:
+        return (
+            (self.r_pad_up, "pad_up", b"up"),
+            (self.r_pad_down, "pad_down", b"down"),
+            (self.r_pad_left, "pad_left", b"left"),
+            (self.r_pad_right, "pad_right", b"right"),
+            (self.r_pad_ok, "pad_ok", b"activate"),
+            (self.r_pad_menu, "pad_menu", b"menu"),
+            (self.r_pad_esc, "pad_esc", b"escape"),
+        )
+
+    def _bottom_button_actions(self) -> tuple[tuple[Rect, str, bytes], ...]:
+        return (
+            (self.r_hud_play_pause, "play_pause", b"toggle_pause"),
+            (self.r_hud_prev_chap, "prev_chap", b"prev_chapter"),
+            (self.r_hud_next_chap, "next_chap", b"next_chapter"),
+            (self.r_hud_menu, "menu", b"menu"),
+            (self.r_hud_esc, "esc", b"escape"),
+            (self.r_hud_subs, "subs", b"cycle_subs"),
+            (self.r_hud_audio, "audio", b"cycle_audio"),
+        )
 
     def handle_event(
         self, ev: DesktopUIEvent, win_w: int, win_h: int, in_player_view: bool
@@ -1529,7 +2076,7 @@ class TinyDVDDesktopUI:
 
         Returns (consumed, play_path, play_title, back_to_library).
         """
-        if win_w > 0 and win_h > 0 and self.last_win_w == 0:
+        if win_w > 0 and win_h > 0 and self._layout_key != (win_w, win_h, in_player_view):
             self.compute_layout_rects(win_w, win_h, in_player_view)
 
         etype = ev.type
@@ -1537,9 +2084,9 @@ class TinyDVDDesktopUI:
         if etype == EVT_MOUSE_MOTION:
             self.mouse_x = ev.x
             self.mouse_y = ev.y
-            if self.dragging_tf:
+            if self.dragging_tf and self._active_textfield(in_player_view) is not None:
                 if ev.motion_state & SDL_BUTTON_LMASK:
-                    tf = self._active_textfield()
+                    tf = self._active_textfield(in_player_view)
                     geom = self._textfield_geometry(self.focus)
                     if tf and geom:
                         r, left_pad = geom
@@ -1560,17 +2107,35 @@ class TinyDVDDesktopUI:
                 self.dirty = True
                 return True, "", "", False
 
-            if self.import_modal_open or (in_player_view and self.mouse_y < 60):
+            if in_player_view and not self.import_modal_open:
+                bars_visible = self.last_hud_visible or self.playback_paused or self.shortcuts_open
+                over_chrome = self.is_point_over_player_chrome(
+                    float(self.mouse_x), float(self.mouse_y), win_w, win_h, bars_visible
+                )
+                if over_chrome:
+                    self._was_over_player_chrome = True
+                    self.dirty = True
+                    return True, "", "", False
+                if self._was_over_player_chrome:
+                    self._was_over_player_chrome = False
+                    self.dirty = True
+                return False, "", "", False
+
+            if self.import_modal_open:
                 self.dirty = True
             return self.import_modal_open, "", "", False
 
         if etype == EVT_MOUSE_UP and ev.button == SDL_BUTTON_LEFT:
             if self.dragging_tf:
                 self.dragging_tf = False
-                tf = self._active_textfield()
+                tf = self._active_textfield(in_player_view)
                 if tf and tf.sel_anchor == tf.cursor:
                     tf.sel_anchor = -1
                     self.dirty = True
+                return True, "", "", False
+            if in_player_view and self.pressed_hud_id:
+                self.pressed_hud_id = ""
+                self.dirty = True
                 return True, "", "", False
             return False, "", "", False
 
@@ -1653,8 +2218,63 @@ class TinyDVDDesktopUI:
                 return True, "", "", False
 
             if in_player_view:
-                if self.last_hud_visible and self.r_back_lib.contains(mx, my):
-                    return True, "", "", True
+                if self.shortcuts_open:
+                    if (not self.r_shortcuts_box.contains(mx, my)) or self.r_shortcuts_close.contains(mx, my):
+                        self.shortcuts_open = False
+                        if win_w > 0 and win_h > 0:
+                            self.compute_layout_rects(win_w, win_h, in_player_view)
+                        self.dirty = True
+                    return True, "", "", False
+
+                if self.remote_open and self.r_remote_box.contains(mx, my):
+                    for r, hud_id, action in self._remote_button_actions():
+                        if r.contains(mx, my):
+                            self.pressed_hud_id = hud_id
+                            res = self._dispatch_player_action(action)
+                            self.dirty = True
+                            return True, "", "", (action == b"escape" and res == 0)
+                    return True, "", "", False
+
+                bars_visible = self.last_hud_visible or self.playback_paused
+                if bars_visible:
+                    if self.r_back_lib.contains(mx, my):
+                        return True, "", "", True
+                    if self.r_hud_shortcuts.contains(mx, my):
+                        self.shortcuts_open = not self.shortcuts_open
+                        if win_w > 0 and win_h > 0:
+                            self.compute_layout_rects(win_w, win_h, in_player_view)
+                        self.dirty = True
+                        return True, "", "", False
+                    if self.r_hud_progress_hit.contains(mx, my):
+                        if self.playback_dur > 0.0:
+                            self._seek_to_progress_x(mx)
+                        return True, "", "", False
+                    for r, hud_id, action in self._bottom_button_actions():
+                        if r.contains(mx, my):
+                            self.pressed_hud_id = hud_id
+                            res = self._dispatch_player_action(action)
+                            self.dirty = True
+                            return True, "", "", (action == b"escape" and res == 0)
+                    if self.r_hud_remote.contains(mx, my):
+                        self.remote_open = not self.remote_open
+                        if win_w > 0 and win_h > 0:
+                            self.compute_layout_rects(win_w, win_h, in_player_view)
+                        self.dirty = True
+                        return True, "", "", False
+                    if self.r_hud_mute.contains(mx, my):
+                        self.is_muted = not self.is_muted
+                        self.pressed_hud_id = "mute"
+                        if self.ctx is not None:
+                            self.core.lib.tdvd_desktop_set_muted(self.ctx, 1 if self.is_muted else 0)
+                        self.dirty = True
+                        return True, "", "", False
+                    if self.r_hud_fullscreen.contains(mx, my):
+                        self.pressed_hud_id = "fullscreen"
+                        self.pending_toggle_fullscreen = True
+                        self.dirty = True
+                        return True, "", "", False
+                    if my < 60.0 or my >= float(win_h) - 92.0:
+                        return True, "", "", False
                 return False, "", "", False
 
             # Library view clicks
@@ -1686,16 +2306,26 @@ class TinyDVDDesktopUI:
             return True, "", "", False
 
         if etype == EVT_TEXTINPUT:
-            if ev.keymod & KMOD_GUI:
-                return True, "", "", False
             txt = ev.text.decode("utf-8", errors="replace")
-            tf = self._active_textfield()
+            tf = self._active_textfield(in_player_view)
             if tf:
+                if ev.keymod & KMOD_GUI:
+                    return True, "", "", False
                 tf.insert_str(txt)
                 if self.focus == FOCUS_SEARCH:
                     self.scroll_y = 0.0
                     self.sync_catalog_snapshot()
                 self.dirty = True
+                return True, "", "", False
+            if in_player_view and not self.import_modal_open:
+                if txt == "?":
+                    self.shortcuts_open = not self.shortcuts_open
+                    if win_w > 0 and win_h > 0:
+                        self.compute_layout_rects(win_w, win_h, in_player_view)
+                    self.dirty = True
+                    return True, "", "", False
+                return False, "", "", False
+            if ev.keymod & KMOD_GUI:
                 return True, "", "", False
             if (not in_player_view) and (not self.import_modal_open) and txt == "/":
                 self.focus = FOCUS_SEARCH
@@ -1719,7 +2349,7 @@ class TinyDVDDesktopUI:
             is_f = (sym == SDLK_f) or (sc == SDL_SCANCODE_F)
             is_u = (sym == SDLK_u) or (sc == SDL_SCANCODE_U)
 
-            tf = self._active_textfield()
+            tf = self._active_textfield(in_player_view)
             if accel and not tf:
                 if (not in_player_view) and (not self.import_modal_open) and (is_v or is_a):
                     self.focus = FOCUS_SEARCH
@@ -1822,6 +2452,9 @@ class TinyDVDDesktopUI:
                     if self.focus == FOCUS_SEARCH and self.filtered_indices:
                         idx = self.selected_filtered if 0 <= self.selected_filtered < len(self.filtered_indices) else 0
                         it = self.items_snapshot[self.filtered_indices[idx]]
+                        self.focus = FOCUS_NONE
+                        self.dragging_tf = False
+                        self.dirty = True
                         return True, it.path, it.title, False
                     return True, "", "", False
                 if sym == SDLK_ESCAPE:
@@ -1870,6 +2503,23 @@ class TinyDVDDesktopUI:
                     return False, "", "", False
                 return True, "", "", False
 
+            if self.shortcuts_open:
+                if sym == SDLK_q:
+                    return False, "", "", False
+                if sym == SDLK_ESCAPE:
+                    self.shortcuts_open = False
+                    if win_w > 0 and win_h > 0:
+                        self.compute_layout_rects(win_w, win_h, in_player_view)
+                    self.dirty = True
+                return True, "", "", False
+
+            if sym == SDLK_r and not accel:
+                self.remote_open = not self.remote_open
+                if win_w > 0 and win_h > 0:
+                    self.compute_layout_rects(win_w, win_h, in_player_view)
+                self.dirty = True
+                return True, "", "", False
+
         return False, "", "", False
 
 
@@ -1906,8 +2556,16 @@ def run_desktop_app(core: TinyDVDCore, dvd_path: str, start_fullscreen: bool) ->
     in_player_view = False
     current_movie_title = ""
     is_fullscreen = bool(start_fullscreen)
+    ui.is_fullscreen = is_fullscreen
     cursor_visible = True
     last_mouse_activity = int(core.lib.tdvd_desktop_get_ticks())
+
+    def toggle_fullscreen() -> None:
+        nonlocal is_fullscreen
+        is_fullscreen = not is_fullscreen
+        ui.is_fullscreen = is_fullscreen
+        core.lib.tdvd_desktop_set_fullscreen(ctx, 1 if is_fullscreen else 0)
+        ui.mark_dirty()
 
     def start_movie(disc_path: str, disc_title: str) -> bool:
         nonlocal in_player_view, current_movie_title, last_mouse_activity
@@ -1921,7 +2579,7 @@ def run_desktop_app(core: TinyDVDCore, dvd_path: str, start_fullscreen: bool) ->
         in_player_view = True
         current_movie_title = disp
         last_mouse_activity = int(core.lib.tdvd_desktop_get_ticks())
-        ui.mark_dirty()
+        ui.on_enter_player_view()
         return True
 
     def back_to_library() -> None:
@@ -1938,7 +2596,7 @@ def run_desktop_app(core: TinyDVDCore, dvd_path: str, start_fullscreen: bool) ->
         current_movie_title = ""
         is_library = True
         core.lib.tdvd_desktop_set_window_title(ctx, b"TinyDVD Cinema")
-        ui.mark_dirty()
+        ui.on_leave_player_view()
 
     try:
         if not is_library:
@@ -1952,6 +2610,9 @@ def run_desktop_app(core: TinyDVDCore, dvd_path: str, start_fullscreen: bool) ->
         wh_c = ctypes.c_int(0)
         dw_c = ctypes.c_int(0)
         dh_c = ctypes.c_int(0)
+        pos_c = ctypes.c_double(0.0)
+        dur_c = ctypes.c_double(0.0)
+        paused_c = ctypes.c_int(0)
 
         running = True
         while running and not core.lib.tdvd_desktop_quit_requested():
@@ -1969,6 +2630,7 @@ def run_desktop_app(core: TinyDVDCore, dvd_path: str, start_fullscreen: bool) ->
                     if not cursor_visible:
                         core.lib.tdvd_desktop_set_cursor_visible(ctx, 1)
                         cursor_visible = True
+                        ui.last_hud_visible = True
                         ui.mark_dirty()
 
                 if ev.type == EVT_QUIT:
@@ -1988,6 +2650,8 @@ def run_desktop_app(core: TinyDVDCore, dvd_path: str, start_fullscreen: bool) ->
                 consumed, play_path, play_title, do_back = ui.handle_event(
                     ev, win_w, win_h, in_player_view
                 )
+                if ui.consume_toggle_fullscreen():
+                    toggle_fullscreen()
                 if consumed:
                     if play_path:
                         start_movie(play_path, play_title)
@@ -2010,16 +2674,41 @@ def run_desktop_app(core: TinyDVDCore, dvd_path: str, start_fullscreen: bool) ->
                         else:
                             running = False
                     elif sym == SDLK_f:
-                        is_fullscreen = not is_fullscreen
-                        core.lib.tdvd_desktop_set_fullscreen(ctx, 1 if is_fullscreen else 0)
-                        ui.mark_dirty()
+                        toggle_fullscreen()
                 elif ev.type == EVT_MOUSE_MOTION and in_player_view:
                     core.lib.tdvd_desktop_vm_action(ctx, b"mouse_move", ev.x, ev.y, 0.0)
                 elif ev.type == EVT_MOUSE_DOWN and in_player_view and ev.button == SDL_BUTTON_LEFT:
                     core.lib.tdvd_desktop_vm_action(ctx, b"mouse_click", ev.x, ev.y, 0.0)
 
             ticks = int(core.lib.tdvd_desktop_get_ticks())
-            if in_player_view and (not ui.import_modal_open):
+            if in_player_view:
+                core.lib.tdvd_desktop_get_playback_state(
+                    ctx, ctypes.byref(pos_c), ctypes.byref(dur_c), ctypes.byref(paused_c)
+                )
+                muted_now = bool(core.lib.tdvd_desktop_is_muted(ctx))
+                bars_visible = cursor_visible or bool(paused_c.value) or ui.shortcuts_open or ui.import_modal_open
+                ui.update_playback_state(
+                    pos_c.value,
+                    dur_c.value,
+                    bool(paused_c.value),
+                    is_fullscreen,
+                    bars_visible,
+                    ticks,
+                    muted=muted_now,
+                )
+            else:
+                bars_visible = False
+
+            keep_cursor = (
+                (not in_player_view)
+                or ui.import_modal_open
+                or ui.shortcuts_open
+                or ui.playback_paused
+                or ui.is_point_over_player_chrome(
+                    float(ui.mouse_x), float(ui.mouse_y), win_w, win_h, bars_visible
+                )
+            )
+            if not keep_cursor:
                 if cursor_visible and (ticks - last_mouse_activity >= CURSOR_IDLE_MS):
                     core.lib.tdvd_desktop_set_cursor_visible(ctx, 0)
                     cursor_visible = False
@@ -2033,7 +2722,7 @@ def run_desktop_app(core: TinyDVDCore, dvd_path: str, start_fullscreen: bool) ->
                 catalog_changed_event.clear()
                 ui.mark_dirty()
 
-            hud_vis = cursor_visible or ui.import_modal_open
+            bars_visible = cursor_visible or ui.playback_paused or ui.shortcuts_open or ui.import_modal_open
             ui.render_if_needed(
                 win_w,
                 win_h,
@@ -2041,11 +2730,11 @@ def run_desktop_app(core: TinyDVDCore, dvd_path: str, start_fullscreen: bool) ->
                 draw_h,
                 in_player_view,
                 current_movie_title,
-                hud_vis,
+                bars_visible,
                 import_changed_event,
             )
 
-            draw_overlay = (not in_player_view) or hud_vis
+            draw_overlay = (not in_player_view) or bars_visible or ui.remote_open
             core.lib.tdvd_desktop_present_frame(ctx, 1 if in_player_view else 0, 1 if draw_overlay else 0)
 
         return 0

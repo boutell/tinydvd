@@ -124,6 +124,20 @@ class TinyDVDCore:
         lib.tdvd_desktop_is_vm_running.argtypes = [ctypes.c_void_p]
         lib.tdvd_desktop_is_vm_running.restype = ctypes.c_int
 
+        lib.tdvd_desktop_get_playback_state.argtypes = [
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_double),
+            ctypes.POINTER(ctypes.c_double),
+            ctypes.POINTER(ctypes.c_int),
+        ]
+        lib.tdvd_desktop_get_playback_state.restype = ctypes.c_int
+
+        lib.tdvd_desktop_is_muted.argtypes = [ctypes.c_void_p]
+        lib.tdvd_desktop_is_muted.restype = ctypes.c_int
+
+        lib.tdvd_desktop_set_muted.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        lib.tdvd_desktop_set_muted.restype = None
+
         lib.tdvd_desktop_vm_action.argtypes = [
             ctypes.c_void_p,
             ctypes.c_char_p,
@@ -294,6 +308,19 @@ class TinyDVDCore:
             ctypes.c_double,
         ]
         lib.tdvd_canvas_x_icon.restype = None
+
+        lib.tdvd_canvas_player_icon.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_int,
+            ctypes.c_double,
+            ctypes.c_double,
+            ctypes.c_double,
+            ctypes.c_double,
+            ctypes.c_double,
+            ctypes.c_double,
+            ctypes.c_double,
+        ]
+        lib.tdvd_canvas_player_icon.restype = None
 
         lib.tdvd_canvas_cache_png.argtypes = [
             ctypes.c_void_p,

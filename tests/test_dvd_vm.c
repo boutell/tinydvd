@@ -36,6 +36,8 @@ typedef struct {
     int domain;
     int pgc_nr;
     int cell_nr;
+    int paused;
+    int pause_events;
 } observed_t;
 
 static observed_t obs = { .lock = PTHREAD_MUTEX_INITIALIZER, .seek_pts = -1 };
@@ -64,6 +66,10 @@ static void on_event(void *user_data, const dvd_vm_event_t *ev) {
         obs.domain = ev->domain;
         obs.pgc_nr = ev->pgc_nr;
         obs.cell_nr = ev->cell_nr;
+        break;
+    case DVD_VM_EVENT_PAUSE:
+        obs.paused = ev->paused ? 1 : 0;
+        obs.pause_events++;
         break;
     default:
         break;
@@ -115,6 +121,9 @@ static int in_vtstt_pgc(const observed_t *s, const void *n) {
 }
 static int button_count_is(const observed_t *s, const void *n) {
     return s->button_count == *(const int *)n;
+}
+static int pause_events_since(const observed_t *s, const void *n) {
+    return s->pause_events > *(const int *)n;
 }
 
 #define EXPECT(cond, ...) do { \
@@ -435,6 +444,20 @@ static void test_bov_synthetic(void) {
 
     /* Wait for VOBU 2 (hli_ss=3) to reset fosl=1 */
     EXPECT(wait_until(button_is, &one), "synthetic BOV: hli_ss=3 did not reset active button to fosl=1");
+
+    /* Pause (Space / toggle_pause) in VTSTT during active BOV must toggle pause without activating B1 */
+    int pev = snapshot().pause_events;
+    dvd_vm_bridge_toggle_pause(vm);
+    EXPECT(wait_until(pause_events_since, &pev), "synthetic BOV: toggle_pause did not emit pause event");
+    EXPECT(snapshot().paused == 1 && snapshot().pgc_nr == 1,
+           "synthetic BOV: toggle_pause activated button instead of pausing (paused=%d pgc=%d)",
+           snapshot().paused, snapshot().pgc_nr);
+    pev = snapshot().pause_events;
+    dvd_vm_bridge_toggle_pause_only(vm);
+    EXPECT(wait_until(pause_events_since, &pev), "synthetic BOV: toggle_pause_only did not resume");
+    EXPECT(snapshot().paused == 0 && snapshot().pgc_nr == 1,
+           "synthetic BOV: toggle_pause_only state unexpected (paused=%d pgc=%d)",
+           snapshot().paused, snapshot().pgc_nr);
 
     /* Press UP on B1 (where U=0 unset and L=3 trap): must NOT cross-wire to Left trap! */
     dvd_vm_bridge_up_button(vm);

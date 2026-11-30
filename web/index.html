@@ -797,6 +797,7 @@
               <button id="btn-toggle-remote" class="hud-btn" title="Toggle On-Screen Remote">Remote</button>
               <button id="btn-subs" class="hud-btn" title="Cycle Subtitles">CC</button>
               <button id="btn-audio" class="hud-btn" title="Cycle Audio Track">Audio</button>
+              <button id="btn-mute" class="hud-btn" title="Mute" aria-label="Mute"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="display:block;"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5" fill="currentColor"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/></svg></button>
               <button id="btn-fullscreen" class="hud-btn" title="Fullscreen">[ &nbsp; ]</button>
             </div>
           </div>
@@ -838,7 +839,7 @@
         <div class="import-field">
           <label class="import-label" for="import-source">DVD Drive or Source Path</label>
           <input id="import-source" type="text" class="import-input" placeholder="/dev/sr0 or /path/to/DVD_FOLDER or movie.iso" autocomplete="off">
-          <div class="import-hint">Optical drive device (e.g. /dev/sr0), mounted disc volume, DVD backup folder, or .iso file.</div>
+          <div id="import-source-hint" class="import-hint">Optical drive device (e.g. /dev/sr0), mounted disc volume, DVD backup folder, or .iso file.</div>
         </div>
         <div class="import-field">
           <label class="import-label" for="import-title">Movie Title (optional)</label>
@@ -963,6 +964,8 @@
 
     const SVG_PLAY = '<svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" style="display:block;"><path d="M8 5v14l11-7z"/></svg>';
     const SVG_PAUSE = '<svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" style="display:block;"><path d="M6 19h4V5H6v14zm8-14v14h4V5h-4z"/></svg>';
+    const SVG_VOL_ON = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="display:block;"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5" fill="currentColor"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/></svg>';
+    const SVG_VOL_MUTED = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="display:block;"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5" fill="currentColor"/><line x1="23" y1="9" x2="17" y2="15"/><line x1="17" y1="9" x2="23" y2="15"/></svg>';
 
     function updatePlayPauseBtn() {
       const btn = document.getElementById('btn-play-pause');
@@ -974,6 +977,16 @@
         btn.innerHTML = SVG_PAUSE;
         btn.setAttribute('title', 'Pause (Space)');
       }
+    }
+
+    function updateMuteBtn() {
+      const btn = document.getElementById('btn-mute');
+      if (!btn) return;
+      const muted = Boolean(video.muted);
+      btn.classList.toggle('active', muted);
+      btn.innerHTML = muted ? SVG_VOL_MUTED : SVG_VOL_ON;
+      btn.setAttribute('title', muted ? 'Unmute' : 'Mute');
+      btn.setAttribute('aria-label', muted ? 'Unmute' : 'Mute');
     }
 
     function clearOverlayCanvas() {
@@ -1544,6 +1557,13 @@
     document.getElementById('btn-next-chapter').onclick = () => sendWS({ type: 'key', key: 'next_chapter' });
     document.getElementById('btn-subs').onclick = () => sendWS({ type: 'key', key: 'cycle_subs' });
     document.getElementById('btn-audio').onclick = () => sendWS({ type: 'key', key: 'cycle_audio' });
+    document.getElementById('btn-mute').onclick = () => {
+      video.muted = !video.muted;
+      updateMuteBtn();
+      showOSD(video.muted ? 'Muted' : 'Unmuted');
+    };
+    video.addEventListener('volumechange', updateMuteBtn);
+    updateMuteBtn();
     document.getElementById('pad-up').onclick = () => sendWS({ type: 'key', key: 'up' });
     document.getElementById('pad-down').onclick = () => sendWS({ type: 'key', key: 'down' });
     document.getElementById('pad-left').onclick = () => sendWS({ type: 'key', key: 'left' });
@@ -1819,19 +1839,37 @@
     const btnCancelImport = document.getElementById('btn-cancel-import');
     const btnPlayImported = document.getElementById('btn-play-imported');
     const btnOpenImport = document.getElementById('btn-open-import');
+    const importSourceHint = document.getElementById('import-source-hint');
     let importPollTimer = null;
     let lastImportState = 'idle';
     let lastImportedDiscId = '';
     let lastImportedTitle = '';
     let importPrefilled = false;
+    let lastPrefilledSource = '';
 
     function renderImportStatus(data) {
       if (!data || data.enabled === false) return;
-      if (!importPrefilled && !data.active) {
-        if (!importSourceInput.value && data.default_source) {
-          importSourceInput.value = data.default_source;
+      const isMac = (data.platform === 'darwin');
+      if (importSourceInput) {
+        importSourceInput.placeholder = isMac
+          ? '/Volumes/DISC_NAME or /path/to/DVD_FOLDER or movie.iso'
+          : '/dev/sr0 or /path/to/DVD_FOLDER or movie.iso';
+      }
+      if (importSourceHint) {
+        importSourceHint.textContent = isMac
+          ? 'Mounted disc volume in /Volumes, DVD backup folder, or .iso file.'
+          : 'Optical drive device (e.g. /dev/sr0), mounted disc volume, DVD backup folder, or .iso file.';
+      }
+      if (!data.active) {
+        const defSrc = data.default_source || '';
+        const cur = importSourceInput.value;
+        if (defSrc !== lastPrefilledSource) {
+          if (!cur || cur === lastPrefilledSource) {
+            importSourceInput.value = defSrc;
+          }
+          lastPrefilledSource = defSrc;
         }
-        importPrefilled = true;
+        importPrefilled = Boolean(lastPrefilledSource);
       }
       // The title the disc's label suggests is only shown, never put in the
       // field: a title in the field names the import, and would still be

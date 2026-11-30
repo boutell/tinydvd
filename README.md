@@ -7,7 +7,7 @@ Unlike standard rippers that throw away menus or split a disc into dozens of dis
 - **Massive Space Savings:** Replaces bulky 1990s MPEG-2 video streams with modern H.264 video and AAC audio, while collapsing the DVD navigation/subtitle stream into tiny `.mvob` ("Meta-VOB") files (~99% smaller than original `.VOB`s).
 - **Single-File `.tdvd` Format:** Packages the entire converted disc into a single `.tdvd` (or `.tinydvd`) file that the player reads in place, with no unpacking, so you can double-click it in a file manager.
 - **Closed Captions, Subtitles & Multi-Track Audio:** Preserves original DVD Closed Captions (SDH), multi-language subtitles, and multiple audio tracks with instant toggling during playback.
-- **Modern Player Controls:** Navigate menus with keyboard or mouse, jump around the clip timeline (`-10s`/`+10s`, `-60s`/`+60s`, `0%`–`90%`), and step through chapters with On-Screen Display (OSD) feedback.
+- **Modern Player Controls:** Navigate menus and interactive titles with keyboard, mouse, or the toggleable on-screen virtual remote, jump around the clip timeline (`-10s`/`+10s`, `-60s`/`+60s`, `0%`–`90%`), and step through chapters with On-Screen Display (OSD) feedback.
 
 ---
 
@@ -370,13 +370,15 @@ You can embed or update thumbnails in existing `.tdvd` archives at any time, wit
 | **`[` / `]`** or **PageUp / PageDown** | Jump to **Previous / Next Chapter** |
 | **`C`** or **`S`** | Toggle / cycle **Closed Captions & Subtitles** (`Off` → `Track 1 [CC/SDH]` → `Track 2` → … → `Off`) |
 | **`A`** | Cycle **Audio** tracks (`Track 1` → `Track 2` → …) |
-| **Space** *(in Clip)* | Toggle playback pause |
+| **Space** *(in Clip / BOV title)* | Toggle playback pause (in a DVD menu, activates highlighted button) |
 | **M** | Return to DVD Root Menu |
 | **Escape** | Go up a menu level (or exit if at root menu) |
+| **R** | Toggle on-screen virtual remote (`▲ ▼ ◄ ►`, `OK`, `Menu`, `Esc`) |
+| **`?`** | Toggle keyboard shortcuts help overlay |
 | **F** | Toggle Fullscreen |
 | **Q** / **Ctrl-C** | Quit |
 
-`tinydvd --help` prints the same list.
+`tinydvd --help` prints the same list. Both the desktop player HUD and the web player also provide on-screen playback controls, a seek bar, a virtual remote, and the `?` shortcuts modal.
 
 ---
 
