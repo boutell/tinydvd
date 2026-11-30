@@ -11,6 +11,7 @@ import io
 import json
 import os
 import shutil
+import struct
 import sys
 import tempfile
 import zipfile
@@ -341,6 +342,103 @@ def test_replace_needs_confirmation(tmp: str) -> None:
     print("  - Replacing an existing TinyDVD only when confirmed: OK")
 
 
+def _make_vobu(hli_ss: int, btn_ns: int, pts_sec: float, dur_sec: float) -> bytes:
+    nv = bytearray(2048)
+    nv[0:4] = b"\x00\x00\x01\xba"
+    nv[14:18] = b"\x00\x00\x01\xbb"
+    nv[38:42] = b"\x00\x00\x01\xbf"
+    nv[44] = 0x00
+    struct.pack_into(">H", nv, 45 + 0x60, hli_ss & 3)
+    nv[45 + 0x72] = btn_ns & 0x3F
+
+    ref = bytearray(2048)
+    ref[0:4] = b"\x00\x00\x01\xba"
+    ref[14:18] = b"\x00\x00\x01\xe0"
+    struct.pack_into(
+        "<4sHHIQIB",
+        ref,
+        23,
+        b"BOVM",
+        1,
+        1,
+        0,
+        int(round(pts_sec * 1e9)),
+        int(round(dur_sec * 1e9)),
+        1,
+    )
+    return bytes(nv + ref)
+
+
+def _make_run(hli_ss: int, btn_ns: int, pts_sec: float, total_sec: float) -> bytes:
+    chunks = bytearray()
+    cur = 0.0
+    while cur < total_sec - 1e-6:
+        step = min(2.0, total_sec - cur)
+        chunks.extend(_make_vobu(hli_ss, btn_ns, pts_sec + cur, step))
+        cur += step
+    return bytes(chunks)
+
+
+def _write_files(folder: str, files: dict[str, bytes]) -> None:
+    os.makedirs(folder, exist_ok=True)
+    for name, data in files.items():
+        with open(os.path.join(folder, name), "wb") as f:
+            f.write(data)
+
+
+def test_thumbnailer_menu_selection(tmp: str) -> None:
+    """Thumbnailer inspects .mvob button tables to find the real interactive menu."""
+    thumb = importlib.import_module("tinydvd-thumbnailer")
+
+    # 1. Dragon's Lair layout: main feature VTS_06 has empty VTS_06_0, tiny 1-frame VTS_05_0,
+    #    and real 4-button main menu in VIDEO_TS after single-button attract + 0-button logo.
+    dl_dir = os.path.join(tmp, "dl_pkg")
+    _write_files(dl_dir, {
+        "VTS_06_VIDEO.mp4": b"\0" * (200 * 1024),
+        "VTS_06_0_VIDEO.mp4": b"\0" * 2048,
+        "VTS_05_0_VIDEO.mp4": b"\0" * (96 * 1024),
+        "VTS_05_0.mvob": _make_run(1, 6, 0.0, 0.5),
+        "VIDEO_TS_VIDEO.mp4": b"\0" * (150 * 1024),
+        "VIDEO_TS.mvob": (
+            _make_run(1, 1, 0.0, 43.0)
+            + _make_run(1, 0, 43.0, 13.0)
+            + _make_run(1, 4, 56.5, 5.0)
+            + _make_run(2, 0, 61.5, 10.0)  # hli_ss=2 preserves the 4 buttons from VOBU 3
+        ),
+    })
+    assert thumb.frame_candidates(thumb.list_videos(dl_dir), package=dl_dir)[0] == ("VIDEO_TS_VIDEO.mp4", 61.5)
+
+    # 2. Warning-only VIDEO_TS (0 buttons) must be ignored in favor of main feature fallback
+    warn_dir = os.path.join(tmp, "warn_pkg")
+    _write_files(warn_dir, {
+        "VTS_01_VIDEO.mp4": b"\0" * (200 * 1024),
+        "VIDEO_TS_VIDEO.mp4": b"\0" * (150 * 1024),
+        "VIDEO_TS.mvob": _make_run(1, 0, 0.0, 10.0),
+    })
+    warn_cands = thumb.frame_candidates(thumb.list_videos(warn_dir), package=warn_dir)
+    assert all(name != "VIDEO_TS_VIDEO.mp4" for name, _sec in warn_cands), warn_cands
+    assert warn_cands[0] == ("VTS_01_VIDEO.mp4", 30)
+
+    # 3. Main feature's own multi-button VTS_04_0 menu beats VIDEO_TS menu
+    main_dir = os.path.join(tmp, "main_pkg")
+    _write_files(main_dir, {
+        "VTS_04_VIDEO.mp4": b"\0" * (200 * 1024),
+        "VTS_04_0_VIDEO.mp4": b"\0" * (120 * 1024),
+        "VTS_04_0.mvob": _make_run(1, 4, 0.0, 60.0),
+        "VIDEO_TS_VIDEO.mp4": b"\0" * (150 * 1024),
+        "VIDEO_TS.mvob": _make_run(1, 4, 0.0, 30.0),
+    })
+    assert thumb.frame_candidates(thumb.list_videos(main_dir), package=main_dir)[0] == ("VTS_04_0_VIDEO.mp4", 5.0)
+
+    # 4. Real synthetic fixture TestDisc.tdvd selects its 2-button VTS_01_0 menu
+    fixture = os.path.join(REPO_ROOT, "tests", "fixtures", "TestDisc.tdvd")
+    assert thumb.frame_candidates(thumb.list_videos(fixture), package=fixture)[0] == ("VTS_01_0_VIDEO.mp4", 0.51)
+    out_png = os.path.join(tmp, "testdisc_thumb.png")
+    assert thumb.pick_frame(fixture, out_png) == ("VTS_01_0_VIDEO.mp4", 0.51)
+    assert os.path.isfile(out_png) and os.path.getsize(out_png) > 0
+    print("  - Thumbnailer selects multi-button interactive menus: OK")
+
+
 def main() -> int:
     print("=== Running TinyDVD archive helper tests ===")
     tmp = tempfile.mkdtemp(prefix="tinydvd_test_archive_")
@@ -354,6 +452,7 @@ def main() -> int:
         test_import_housekeeping(tmp)
         test_mounted_disc_drive(tmp)
         test_replace_needs_confirmation(tmp)
+        test_thumbnailer_menu_selection(tmp)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
     print("All archive helper tests passed!")

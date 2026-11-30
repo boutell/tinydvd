@@ -336,7 +336,7 @@ Changing a `.tdvd` file (metadata or thumbnail) writes a new copy next to it and
 
 ### Thumbnails & Cover Art (`tinydvd-set-thumbnail`)
 
-New `.tdvd` files get a thumbnail during conversion. It's a frame from the disc's main menu: the menu video of the title set that holds the main feature. If there's no such menu, it's a frame 30 seconds into the main feature, past any fade-in. The disc-level menu video is skipped, because it usually holds the copyright warnings.
+New `.tdvd` files get a thumbnail during conversion. It looks for a frame from an interactive menu whose `.mvob` defines menu buttons (skipping copyright warnings and single-button intro loops), checking the main feature's title-set menu first and then disc-level or other title-set menus, falling back to 30 seconds into the largest title.
 
 You can embed or update thumbnails in existing `.tdvd` archives at any time, without re-encoding:
 
