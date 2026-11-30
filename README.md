@@ -1,13 +1,16 @@
-# tinydvd
+# TinyDVD
 
-**tinydvd** shrinks full DVDs down to a fraction of their original size (~75–80% smaller, e.g., **7.8 GB → 1.8 GB**) using modern H.264/AAC compression **without losing the interactive DVD experience**.
+TinyDVD converts a whole DVD into a single `.tdvd` file, typically 1.5–2 GB instead of 7–8 GB, and plays it back with its menus, extras, chapters, audio tracks, subtitles and closed captions intact.
 
-Unlike standard rippers that throw away menus or split a disc into dozens of disconnected files, **tinydvd** keeps everything that makes a DVD a DVD:
-- **Full Interactive DVD Menus:** Root menus, animated transitions, scene selection, language/audio setup, and bonus feature navigation work just like a real DVD player.
-- **Massive Space Savings:** Replaces bulky 1990s MPEG-2 video streams with modern H.264 video and AAC audio, while collapsing the DVD navigation/subtitle stream into tiny `.mvob` ("Meta-VOB") files (~99% smaller than original `.VOB`s).
-- **Single-File `.tdvd` Format:** Packages the entire converted disc into a single `.tdvd` (or `.tinydvd`) file that the player reads in place, with no unpacking, so you can double-click it in a file manager.
-- **Closed Captions, Subtitles & Multi-Track Audio:** Preserves original DVD Closed Captions (SDH), multi-language subtitles, and multiple audio tracks with instant toggling during playback.
-- **Modern Player Controls:** Navigate menus and interactive titles with keyboard, mouse, or the toggleable on-screen virtual remote, jump around the clip timeline (`-10s`/`+10s`, `-60s`/`+60s`, `0%`–`90%`), and step through chapters with On-Screen Display (OSD) feedback.
+Video is re-encoded to H.264 and audio to AAC; the disc's navigation tables, menu highlights and subpicture streams stay in small `.mvob` files alongside them. Everything lives in one uncompressed archive that both the desktop player (macOS and Linux) and the built-in web player read directly in place, with no unpacking or second copy of the video.
+
+- **Whole disc, one file:** root menus, animated transitions, scene selection, bonus features, chapters, multiple audio tracks, subtitles and closed captions are preserved in a single `.tdvd` (or `.tinydvd`) file.
+- **Desktop and web players:** browse and search your library by title, director, cast, genre or year, import discs straight from a drive, folder or `.iso`, or stream the same `.tdvd` files to browsers on your network with `tinydvd --serve`.
+- **Keyboard, mouse and virtual remote:** click menu buttons directly, navigate with arrow keys or the toggleable on-screen remote, seek along the timeline, and switch chapters, audio tracks and subtitles with on-screen feedback.
+
+![TinyDVD desktop library](docs/screenshots/desktop-library.png)
+
+![Interactive DVD menu playback with controls and virtual remote](docs/screenshots/player-menu.png)
 
 ---
 
@@ -291,6 +294,8 @@ You can stream any `.tdvd` movie or an entire folder of movies to modern web bro
 * **Streaming straight from your files**: the web player reads the same video and audio files as the desktop player, in place inside each `.tdvd`, with no copies, conversion or cache. Videos stream as HLS in segments of a few seconds, so starting, seeking and skipping chapters download only what's needed, which keeps things quick over slower connections too. Only the audio track you're listening to is downloaded. Safari plays HLS itself; other browsers use the bundled [hls.js](https://github.com/video-dev/hls.js). While a video loads, the player shows a spinner and the disc waits for it.
 * **Live Catalog Search**: Search your collection instantly by **actor, director, genre, title, year**, or plot summary.
 
+![TinyDVD web player streaming in a browser](docs/screenshots/web-player.png)
+
 ### Movie Metadata (`tinydvd_metadata.py`)
 
 To add cast, directors, release years and plot summaries to `.tdvd` files you already have:
@@ -378,7 +383,7 @@ You can embed or update thumbnails in existing `.tdvd` archives at any time, wit
 | **F** | Toggle Fullscreen |
 | **Q** / **Ctrl-C** | Quit |
 
-`tinydvd --help` prints the same list. Both the desktop player HUD and the web player also provide on-screen playback controls, a seek bar, a virtual remote, and the `?` shortcuts modal.
+`tinydvd --help` prints the same list. Both the desktop player HUD and the web player also provide on-screen playback controls, mute, a seek bar, a virtual remote, and the `?` shortcuts modal.
 
 ---
 
@@ -432,6 +437,8 @@ typedef struct {
 
 ### Transcoded Output Directory Layout
 
+An unpacked directory and a `.tdvd` archive hold the same files:
+
 ```text
 tinydvds/MY_MOVIE/
 ├── VIDEO_TS.IFO                  # Original Video Manager navigation metadata
@@ -448,7 +455,9 @@ tinydvds/MY_MOVIE/
 ├── VTS_01_VIDEO.mp4              # Companion title H.264 video
 ├── VTS_01_AUDIO_1.mp4            # AAC audio, one file per DVD audio stream
 ├── VTS_01_AUDIO_2.mp4
-└── vts_01_keyframes.txt          # Generated x264 keyframe table
+├── vts_01_keyframes.txt          # Generated x264 keyframe table
+├── thumbnail.png                 # Embedded menu/feature thumbnail for library UI and file managers
+└── metadata.json                 # Movie details (title, year, director, cast, genres, overview)
 ```
 
 ### How `dvdbackup` Uses `libdvdcss`
