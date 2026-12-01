@@ -16,9 +16,12 @@ import glob
 import struct
 import argparse
 import subprocess
+import re
 import shutil
 import signal
 import tempfile
+import threading
+import time
 import contextlib
 import json
 from fractions import Fraction
@@ -491,8 +494,220 @@ def needs_segmented_transcode(vob_paths, segments, is_menu):
     return False
 
 
+FFMPEG_OUT_TIME_RE = re.compile(r"^(\d+):(\d{2}):(\d{2}(?:\.\d+)?)$")
+
+
+def _format_duration(seconds: float) -> str:
+    secs = max(0, int(round(seconds)))
+    h, rem = divmod(secs, 3600)
+    m, s = divmod(rem, 60)
+    return f"{h}:{m:02d}:{s:02d}" if h > 0 else f"{m}:{s:02d}"
+
+
+def _parse_ffmpeg_time_us(fields: dict) -> float | None:
+    raw_us = fields.get("out_time_us", "")
+    if raw_us and raw_us != "N/A":
+        try:
+            val = int(raw_us)
+            if val >= 0:
+                return val / 1e6
+        except ValueError:
+            pass
+    m = FFMPEG_OUT_TIME_RE.match(fields.get("out_time", ""))
+    if m:
+        return int(m.group(1)) * 3600 + int(m.group(2)) * 60 + float(m.group(3))
+    return None
+
+
+def _format_ffmpeg_speed(raw: str) -> str:
+    s = (raw or "").strip()
+    if not s or s == "N/A" or not s.endswith("x"):
+        return ""
+    try:
+        val = float(s[:-1])
+    except ValueError:
+        return ""
+    if val >= 10.0:
+        return f"{val:.0f}x"
+    if val >= 0.05:
+        return f"{val:.1f}x"
+    return ""
+
+
+def _vob_bytes(paths) -> int:
+    total = 0
+    for p in paths or ():
+        try:
+            if os.path.exists(p):
+                total += os.path.getsize(p)
+        except OSError:
+            pass
+    return total
+
+
+class _ProgressTracker:
+    """
+    Reports DVD-wide conversion percentage (weighted by VOB size so the main
+    movie dominates small menus and extras) as either an inline TTY status line
+    or throttled `[progress] NN% | ...` lines for the GUI importer log parser.
+    """
+
+    def __init__(self, total_bytes: int = 0, video_count: int = 1, stream=None, is_tty: bool | None = None):
+        self.total_bytes = max(0, int(total_bytes))
+        self.done_bytes = 0
+        self.video_count = max(1, int(video_count))
+        self._stream = stream if stream is not None else sys.stdout
+        self._is_tty = bool(self._stream.isatty()) if is_tty is None else bool(is_tty)
+        self._lock = threading.Lock()
+        self._tty_active = False
+        self._last_emit = 0.0
+        self._last_line = ""
+
+    def _overall_pct(self, group_bytes: int, local_frac: float) -> int:
+        clamped = max(0.0, min(1.0, local_frac))
+        if self.total_bytes > 0:
+            frac = (self.done_bytes + max(0, group_bytes) * clamped) / self.total_bytes
+        else:
+            frac = clamped
+        return min(99, max(0, int(frac * 100)))
+
+    def _emit(self, pct: int | None, desc: str, force: bool = False) -> None:
+        with self._lock:
+            now = time.monotonic()
+            if not force and (now - self._last_emit) < 0.5:
+                return
+            pct_str = f"{pct}%" if pct is not None else "-"
+            wire = f"[progress] {pct_str} | {desc}"
+            if not force and wire == self._last_line:
+                return
+            self._last_emit = now
+            self._last_line = wire
+            if self._is_tty:
+                self._stream.write(f"\r{desc}\x1b[K")
+                self._stream.flush()
+                self._tty_active = True
+            else:
+                self._stream.write(wire + "\n")
+                self._stream.flush()
+
+    def report(
+        self,
+        label: str,
+        group_bytes: int,
+        cur_sec: float,
+        total_dur: float,
+        speed: str = "",
+        force: bool = False,
+    ) -> None:
+        cur_sec = max(0.0, float(cur_sec))
+        total_dur = max(0.0, float(total_dur))
+        if total_dur > 0:
+            local_frac = min(1.0, cur_sec / total_dur)
+            local_pct = min(99, int(local_frac * 100))
+            overall_pct = self._overall_pct(group_bytes, local_frac)
+            cur_disp = min(cur_sec, total_dur)
+            detail = f"{_format_duration(cur_disp)}/{_format_duration(total_dur)}"
+            if speed:
+                detail += f", {speed}"
+            dominant = (self.video_count == 1) or (self.total_bytes > 0 and group_bytes >= 0.90 * self.total_bytes)
+            if dominant:
+                desc = f"Encoding {label}: {overall_pct}% ({detail})"
+            else:
+                desc = f"Encoding {overall_pct}% - {label} {local_pct}% ({detail})"
+            self._emit(overall_pct, desc, force=force)
+        else:
+            detail = _format_duration(cur_sec) + (f", {speed}" if speed else "")
+            pct = self._overall_pct(group_bytes, 0.0) if self.total_bytes > 0 else None
+            self._emit(pct, f"Encoding {label} ({detail})", force=force)
+
+    def status(self, desc: str) -> None:
+        if self._is_tty:
+            return
+        pct = self._overall_pct(0, 0.0) if self.total_bytes > 0 else None
+        self._emit(pct, desc, force=True)
+
+    def clear_tty(self) -> None:
+        with self._lock:
+            if self._tty_active:
+                self._stream.write("\r\x1b[K")
+                self._stream.flush()
+                self._tty_active = False
+
+    def finish_unit(self, group_bytes: int) -> None:
+        self.clear_tty()
+        with self._lock:
+            if self.total_bytes > 0:
+                self.done_bytes = min(self.total_bytes, self.done_bytes + max(0, int(group_bytes)))
+            self._last_emit = 0.0
+            self._last_line = ""
+
+
+def _run_ffmpeg_with_progress(cmd, on_progress=None, clear_tty=None):
+    """
+    Run ffmpeg with `-progress pipe:1`, draining stderr on a background thread
+    so pipes cannot deadlock and preserving recent stderr lines on failure.
+    """
+    proc = subprocess.Popen(
+        cmd,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        errors="replace",
+        bufsize=1,
+    )
+    err_lines = []
+
+    def drain_stderr():
+        if not proc.stderr:
+            return
+        for raw in iter(proc.stderr.readline, ""):
+            line = raw.rstrip("\r\n")
+            if not line:
+                continue
+            if len(err_lines) >= 50:
+                err_lines.pop(0)
+            err_lines.append(line)
+            if clear_tty is not None:
+                clear_tty()
+            print(line, file=sys.stderr, flush=True)
+
+    err_t = threading.Thread(target=drain_stderr, name="tdvd-ffmpeg-stderr", daemon=True)
+    err_t.start()
+    try:
+        fields = {}
+        if proc.stdout:
+            for raw in iter(proc.stdout.readline, ""):
+                line = raw.strip()
+                if "=" not in line:
+                    continue
+                key, val = line.split("=", 1)
+                key = key.strip()
+                val = val.strip()
+                fields[key] = val
+                if key == "progress":
+                    if on_progress is not None:
+                        cur_sec = _parse_ffmpeg_time_us(fields)
+                        if cur_sec is not None:
+                            on_progress(cur_sec, _format_ffmpeg_speed(fields.get("speed", "")))
+                    fields.clear()
+        rc = proc.wait()
+    except BaseException:
+        proc.terminate()
+        try:
+            proc.wait(timeout=2.0)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+        raise
+    finally:
+        err_t.join(timeout=2.0)
+    return rc, err_lines
+
+
 def _transcode_segmented_vob(segments, output_mkv, crf=18, preset="slow", sar=None, rate="30000/1001",
-                             audio_ids=None, tune=None, is_menu=True):
+                             audio_ids=None, tune=None, is_menu=True, label=None, group_bytes=0,
+                             progress=None):
     """
     Transcodes a menu or multi-segment VOB where individual VOB_IDs may be
     still-frame menus (1 I-frame held for N seconds) or have discontinuous PTS.
@@ -512,107 +727,138 @@ def _transcode_segmented_vob(segments, output_mkv, crf=18, preset="slow", sar=No
     """
     keyint_params = "keyint=15:min-keyint=1:open-gop=0:scenecut=0" if is_menu else "keyint=30:min-keyint=1:open-gop=0:scenecut=0"
     tune_args = ["-tune", tune] if tune else []
-    with tempfile.TemporaryDirectory(prefix="tinydvd_seg_") as tmpdir:
-        seg_mkvs = []
-        for idx, seg in enumerate(segments):
-            dur = max(0.1, float(seg["duration_sec"]))
-            seg_vob = os.path.join(tmpdir, f"seg_{idx:03d}.vob")
-            seg_mkv = os.path.join(tmpdir, f"seg_{idx:03d}.mkv")
+    unit_label = label or os.path.splitext(os.path.basename(output_mkv))[0].lstrip(".")
+    total_dur = sum(max(0.1, float(s["duration_sec"])) for s in segments)
+    done_dur = 0.0
+    t0 = time.monotonic()
 
-            chunks = seg.get("chunks") or [(seg["vob_path"], seg["start_byte"], seg["end_byte"])]
-            with open(seg_vob, "wb") as fout:
-                for chunk_path, chunk_start, chunk_end in chunks:
-                    with open(chunk_path, "rb") as fin:
-                        fin.seek(chunk_start)
-                        remaining = chunk_end - chunk_start
-                        while remaining > 0:
-                            chunk = fin.read(min(1024 * 1024, remaining))
-                            if not chunk:
-                                break
-                            fout.write(chunk)
-                            remaining -= len(chunk)
+    try:
+        with tempfile.TemporaryDirectory(prefix="tinydvd_seg_") as tmpdir:
+            seg_mkvs = []
+            if progress is not None:
+                progress.report(unit_label, group_bytes, 0.0, total_dur, force=True)
+            for idx, seg in enumerate(segments):
+                dur = max(0.1, float(seg["duration_sec"]))
+                seg_vob = os.path.join(tmpdir, f"seg_{idx:03d}.vob")
+                seg_mkv = os.path.join(tmpdir, f"seg_{idx:03d}.mkv")
 
-            try:
-                vf = f"{DEINTERLACE_MENU},tpad=stop_mode=clone:stop_duration={dur:.6f},fps={rate},trim=duration={dur:.6f},setpts=PTS-STARTPTS"
-                if sar:
-                    vf += f",setsar={sar.replace(':', '/')}"
-                seg_ids = present_audio_ids(seg_vob, "mpeg") if seg["audio_sectors"] > 0 else []
-                wanted = list(audio_ids) if audio_ids else [seg_ids[0] if seg_ids else None]
-                # The video filter (setpts=PTS-STARTPTS) starts the video at 0. Move
-                # the audio back by the same amount, so the two stay in sync, then
-                # pad or trim it to start at 0 too
-                shift = video_start_offset(seg_vob)
-                audio_filter = (f"asetpts=PTS-{shift:.6f}/TB,aresample=async=1:first_pts=0,"
-                                f"apad=whole_dur={dur:.6f}")
-                extra_input = []
-                audio_args = ["-map", "0:v:0"]
-                for k, sid in enumerate(wanted):
-                    if sid is not None and sid in seg_ids:
-                        # The segment's own stream, padded out to its full duration
-                        audio_args += ["-map", f"0:i:{sid:#x}", f"-filter:a:{k}", audio_filter]
-                    else:
-                        # Not in this segment: silence, so every segment has the
-                        # same tracks to concatenate
-                        extra_input += ["-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo"]
-                        audio_args += ["-map", f"{len(extra_input) // 4}:a:0"]
-                audio_args += ["-t", f"{dur:.6f}"]
-                cmd = [
-                    "ffmpeg", "-nostdin", "-y", "-hide_banner", "-loglevel", "error",
-                    "-probesize", "50M", "-analyzeduration", "50M",
-                    "-f", "mpeg", "-i", seg_vob,
-                    *extra_input,
-                    "-vf", vf,
-                    *audio_args,
-                    "-c:v", "libx264", "-crf", str(crf), "-preset", preset,
-                    *tune_args,
-                    "-x264-params", keyint_params,
-                    "-c:a", "pcm_f32le", "-ac", "2", "-ar", "48000",
-                    seg_mkv
+                chunks = seg.get("chunks") or [(seg["vob_path"], seg["start_byte"], seg["end_byte"])]
+                with open(seg_vob, "wb") as fout:
+                    for chunk_path, chunk_start, chunk_end in chunks:
+                        with open(chunk_path, "rb") as fin:
+                            fin.seek(chunk_start)
+                            remaining = chunk_end - chunk_start
+                            while remaining > 0:
+                                chunk = fin.read(min(1024 * 1024, remaining))
+                                if not chunk:
+                                    break
+                                fout.write(chunk)
+                                remaining -= len(chunk)
+
+                try:
+                    vf = f"{DEINTERLACE_MENU},tpad=stop_mode=clone:stop_duration={dur:.6f},fps={rate},trim=duration={dur:.6f},setpts=PTS-STARTPTS"
+                    if sar:
+                        vf += f",setsar={sar.replace(':', '/')}"
+                    seg_ids = present_audio_ids(seg_vob, "mpeg") if seg["audio_sectors"] > 0 else []
+                    wanted = list(audio_ids) if audio_ids else [seg_ids[0] if seg_ids else None]
+                    # The video filter (setpts=PTS-STARTPTS) starts the video at 0. Move
+                    # the audio back by the same amount, so the two stay in sync, then
+                    # pad or trim it to start at 0 too
+                    shift = video_start_offset(seg_vob)
+                    audio_filter = (f"asetpts=PTS-{shift:.6f}/TB,aresample=async=1:first_pts=0,"
+                                    f"apad=whole_dur={dur:.6f}")
+                    extra_input = []
+                    audio_args = ["-map", "0:v:0"]
+                    for k, sid in enumerate(wanted):
+                        if sid is not None and sid in seg_ids:
+                            # The segment's own stream, padded out to its full duration
+                            audio_args += ["-map", f"0:i:{sid:#x}", f"-filter:a:{k}", audio_filter]
+                        else:
+                            # Not in this segment: silence, so every segment has the
+                            # same tracks to concatenate
+                            extra_input += ["-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo"]
+                            audio_args += ["-map", f"{len(extra_input) // 4}:a:0"]
+                    audio_args += ["-t", f"{dur:.6f}"]
+                    cmd = [
+                        "ffmpeg", "-nostdin", "-y", "-hide_banner", "-loglevel", "error",
+                        "-nostats", "-progress", "pipe:1",
+                        "-probesize", "50M", "-analyzeduration", "50M",
+                        "-f", "mpeg", "-i", seg_vob,
+                        *extra_input,
+                        "-vf", vf,
+                        *audio_args,
+                        "-c:v", "libx264", "-crf", str(crf), "-preset", preset,
+                        *tune_args,
+                        "-x264-params", keyint_params,
+                        "-c:a", "pcm_f32le", "-ac", "2", "-ar", "48000",
+                        seg_mkv
+                    ]
+
+                    on_seg_prog = (
+                        (lambda cur_sec, spd, _base=done_dur, _dur=dur: progress.report(
+                            unit_label, group_bytes, _base + min(cur_sec, _dur), total_dur, speed=spd
+                        ))
+                        if progress is not None else None
+                    )
+                    rc, _ = _run_ffmpeg_with_progress(
+                        cmd,
+                        on_progress=on_seg_prog,
+                        clear_tty=progress.clear_tty if progress is not None else None,
+                    )
+                    if rc != 0:
+                        raise RuntimeError(f"FFmpeg segment transcode failed for segment {idx} (VOB_ID {seg['vob_id']})")
+                finally:
+                    if os.path.exists(seg_vob):
+                        os.remove(seg_vob)
+                done_dur += dur
+                if progress is not None:
+                    progress.report(unit_label, group_bytes, done_dur, total_dur)
+                seg_mkvs.append((seg_mkv, dur))
+
+            joined = os.path.join(tmpdir, "joined.mkv")
+            if len(seg_mkvs) == 1:
+                shutil.move(seg_mkvs[0][0], joined)
+            else:
+                concat_txt = os.path.join(tmpdir, "concat.txt")
+                # Each segment's exact length, from the disc's navigation data: the
+                # concat demuxer otherwise measures it, and the AAC encoder's extra
+                # start-up samples make every segment look a little long, pushing
+                # each later segment further from where the disc expects it
+                with open(concat_txt, "w") as f:
+                    for m, seg_dur in seg_mkvs:
+                        f.write(f"file '{m}'\nduration {seg_dur:.6f}\n")
+                cmd_concat = [
+                    "ffmpeg", "-nostdin", "-y", "-hide_banner", "-loglevel", "error", "-nostats",
+                    "-f", "concat", "-safe", "0", "-i", concat_txt,
+                    "-c", "copy", joined
                 ]
-
-                res = subprocess.run(cmd)
+                res = subprocess.run(cmd_concat)
                 if res.returncode != 0:
-                    raise RuntimeError(f"FFmpeg segment transcode failed for segment {idx} (VOB_ID {seg['vob_id']})")
-            finally:
-                if os.path.exists(seg_vob):
-                    os.remove(seg_vob)
-            seg_mkvs.append((seg_mkv, dur))
+                    raise RuntimeError("FFmpeg segment concatenation failed")
 
-        joined = os.path.join(tmpdir, "joined.mkv")
-        if len(seg_mkvs) == 1:
-            shutil.move(seg_mkvs[0][0], joined)
-        else:
-            concat_txt = os.path.join(tmpdir, "concat.txt")
-            # Each segment's exact length, from the disc's navigation data: the
-            # concat demuxer otherwise measures it, and the AAC encoder's extra
-            # start-up samples make every segment look a little long, pushing
-            # each later segment further from where the disc expects it
-            with open(concat_txt, "w") as f:
-                for m, seg_dur in seg_mkvs:
-                    f.write(f"file '{m}'\nduration {seg_dur:.6f}\n")
-            cmd_concat = [
-                "ffmpeg", "-nostdin", "-y", "-hide_banner", "-loglevel", "error",
-                "-f", "concat", "-safe", "0", "-i", concat_txt,
-                "-c", "copy", joined
-            ]
-            res = subprocess.run(cmd_concat)
+            if progress is not None:
+                progress.clear_tty()
+                progress.status(f"Encoding {unit_label} audio...")
+            # The audio, encoded once for the whole video
+            res = subprocess.run([
+                "ffmpeg", "-nostdin", "-y", "-hide_banner", "-loglevel", "error", "-nostats",
+                "-i", joined, "-map", "0", "-c:v", "copy",
+                "-c:a", "aac", "-b:a", "192k", "-ac", "2", "-ar", "48000",
+                output_mkv
+            ])
             if res.returncode != 0:
-                raise RuntimeError("FFmpeg segment concatenation failed")
+                raise RuntimeError("FFmpeg audio encode failed")
+            if progress is not None:
+                progress.finish_unit(group_bytes)
+    finally:
+        if progress is not None:
+            progress.clear_tty()
 
-        # The audio, encoded once for the whole video
-        res = subprocess.run([
-            "ffmpeg", "-nostdin", "-y", "-hide_banner", "-loglevel", "error",
-            "-i", joined, "-map", "0", "-c:v", "copy",
-            "-c:a", "aac", "-b:a", "192k", "-ac", "2", "-ar", "48000",
-            output_mkv
-        ])
-        if res.returncode != 0:
-            raise RuntimeError("FFmpeg audio encode failed")
-
-    print(f"[transcode] Output generated (segmented): {output_mkv}")
+    elapsed = time.monotonic() - t0
+    print(f"[transcode] Encoded {unit_label} ({len(segments)} segments, {_format_duration(total_dur)}) in {_format_duration(elapsed)}")
 
 
-def transcode_video(vob_paths, qpfile_path, output_mkv, keyframe_times=None, crf=18, preset="slow", tune="film", sar=None, segments=None, is_menu=False, rate="30000/1001", audio_ids=None):
+def transcode_video(vob_paths, qpfile_path, output_mkv, keyframe_times=None, crf=18, preset="slow", tune="film", sar=None, segments=None, is_menu=False, rate="30000/1001", audio_ids=None, label=None, progress=None):
     """
     Run ffmpeg to encode companion video + audio into an MKV container.
     - Uses per-segment tpad encoding for menus or still-frame VOBs so every VOB_ID
@@ -625,12 +871,17 @@ def transcode_video(vob_paths, qpfile_path, output_mkv, keyframe_times=None, crf
     else:
         input_spec = "concat:" + "|".join(os.path.abspath(p) for p in vob_paths)
 
+    unit_label = label or os.path.splitext(os.path.basename(output_mkv))[0].lstrip(".")
+    group_bytes = _vob_bytes(vob_paths)
+    tracker = progress if progress is not None else _ProgressTracker(total_bytes=group_bytes, video_count=1)
+
     if needs_segmented_transcode(vob_paths, segments, is_menu):
         if audio_ids is None:
             audio_ids = sorted(present_audio_ids(input_spec))
         print(f"[ffmpeg] Encoding {len(segments)} VOB_ID segment(s) with still-frame/menu timeline preservation -> {os.path.basename(output_mkv)}")
         _transcode_segmented_vob(segments, output_mkv, crf=crf, preset=preset, sar=sar, rate=rate,
-                                 audio_ids=audio_ids, tune=None if is_menu else tune, is_menu=is_menu)
+                                 audio_ids=audio_ids, tune=None if is_menu else tune, is_menu=is_menu,
+                                 label=unit_label, group_bytes=group_bytes, progress=tracker)
         return
 
     keyframe_args = []
@@ -667,7 +918,7 @@ def transcode_video(vob_paths, qpfile_path, output_mkv, keyframe_times=None, crf
     audio_filter = ["-af", f"asetpts=PTS-{shift:.6f}/TB,aresample=async=1:first_pts=0"] if ids else []
 
     cmd = [
-        "ffmpeg", "-nostdin", "-y",
+        "ffmpeg", "-nostdin", "-y", "-hide_banner", "-loglevel", "error", "-nostats", "-progress", "pipe:1",
         "-probesize", "50M", "-analyzeduration", "50M",
         "-i", input_spec,
         *filler_inputs,
@@ -689,11 +940,32 @@ def transcode_video(vob_paths, qpfile_path, output_mkv, keyframe_times=None, crf
         output_mkv
     ]
 
-    print("[ffmpeg] Running:", " ".join(cmd[:14]), "...")
-    res = subprocess.run(cmd)
-    if res.returncode != 0:
-        raise RuntimeError(f"FFmpeg transcode failed with exit code {res.returncode}")
-    print(f"[transcode] Output generated: {output_mkv}")
+    total_dur = sum(max(0.0, float(s["duration_sec"])) for s in segments) if segments else 0.0
+    if total_dur > 0:
+        print(f"[transcode] Encoding {unit_label} ({_format_duration(total_dur)})...")
+    else:
+        print(f"[transcode] Encoding {unit_label}...")
+
+    t0 = time.monotonic()
+    tracker.report(unit_label, group_bytes, 0.0, total_dur, force=True)
+    try:
+        rc, _ = _run_ffmpeg_with_progress(
+            cmd,
+            on_progress=lambda cur, spd: tracker.report(unit_label, group_bytes, cur, total_dur, speed=spd),
+            clear_tty=tracker.clear_tty,
+        )
+    finally:
+        tracker.clear_tty()
+    if rc != 0:
+        raise RuntimeError(f"FFmpeg transcode failed with exit code {rc}")
+    tracker.finish_unit(group_bytes)
+
+    elapsed = time.monotonic() - t0
+    if total_dur > 0:
+        avg_spd = f" ({total_dur / elapsed:.1f}x)" if elapsed >= 0.2 else ""
+        print(f"[transcode] Encoded {unit_label} ({_format_duration(total_dur)}) in {_format_duration(elapsed)}{avg_spd}")
+    else:
+        print(f"[transcode] Encoded {unit_label} in {_format_duration(elapsed)}")
 
 
 def _make_ref_bytes_for_vobu(vts_id, vobu):
@@ -792,7 +1064,7 @@ def copy_ifo_and_bup(input_dir, output_dir):
     print(f"[transcode] Copied {copied} IFO/BUP navigation metadata files.")
 
 
-def process_vmgm(input_dir, output_dir, fps=None, crf=18, preset="slow", sar=None, keep_audio=False):
+def process_vmgm(input_dir, output_dir, fps=None, crf=18, preset="slow", sar=None, keep_audio=False, progress=None):
     """Process VIDEO_TS.VOB (VMGM domain) if present."""
     vmgm_vobs = find_dvd_files(input_dir, "VIDEO_TS.VOB")
     if not vmgm_vobs:
@@ -815,13 +1087,21 @@ def process_vmgm(input_dir, output_dir, fps=None, crf=18, preset="slow", sar=Non
             segments=segments,
             is_menu=True,
             rate=rate,
-            audio_ids=audio_ids
+            audio_ids=audio_ids,
+            label="VMGM menu",
+            progress=progress
         )
+        if progress is not None:
+            progress.status("Splitting VMGM menu into MP4 tracks...")
         finish_video(output_mkv, output_dir, "VIDEO_TS_VIDEO.mp4")
+        if progress is not None:
+            progress.status("Writing VMGM menu navigation data...")
         emit_mvob_files(vmgm_vobs, 0, vobus, output_dir, keep_audio=keep_audio)
+    elif progress is not None:
+        progress.finish_unit(_vob_bytes(vmgm_vobs))
 
 
-def process_vts(input_dir, output_dir, vts_id, fps=None, crf=18, preset="slow", tune="film", sar=None, keep_audio=False):
+def process_vts(input_dir, output_dir, vts_id, fps=None, crf=18, preset="slow", tune="film", sar=None, keep_audio=False, progress=None):
     print(f"\n=== Processing Video Title Set VTS_{vts_id:02d} ===")
 
     vob_files = find_dvd_files(input_dir, f"VTS_{vts_id:02d}_[1-9]*.VOB")
@@ -850,10 +1130,18 @@ def process_vts(input_dir, output_dir, vts_id, fps=None, crf=18, preset="slow", 
                 segments=menu_segments,
                 is_menu=True,
                 rate=menu_rate,
-                audio_ids=menu_audio
+                audio_ids=menu_audio,
+                label=f"VTS_{vts_id:02d} menu",
+                progress=progress
             )
+            if progress is not None:
+                progress.status(f"Splitting VTS_{vts_id:02d} menu into MP4 tracks...")
             finish_video(menu_mkv, output_dir, f"VTS_{vts_id:02d}_0_VIDEO.mp4")
+            if progress is not None:
+                progress.status(f"Writing VTS_{vts_id:02d} menu navigation data...")
             emit_mvob_files(menu_vobs, vts_id, menu_vobus, output_dir, keep_audio=keep_audio)
+        elif progress is not None:
+            progress.finish_unit(_vob_bytes(menu_vobs))
 
     if not vob_files:
         return
@@ -890,11 +1178,17 @@ def process_vts(input_dir, output_dir, vts_id, fps=None, crf=18, preset="slow", 
         segments=segments,
         is_menu=False,
         rate=title_rate,
-        audio_ids=title_audio
+        audio_ids=title_audio,
+        label=f"VTS_{vts_id:02d}",
+        progress=progress
     )
+    if progress is not None:
+        progress.status(f"Splitting VTS_{vts_id:02d} into MP4 tracks...")
     finish_video(output_mkv, output_dir, f"VTS_{vts_id:02d}_VIDEO.mp4")
 
     # Emit compact MVOB files
+    if progress is not None:
+        progress.status(f"Writing VTS_{vts_id:02d} navigation data...")
     emit_mvob_files(vob_files, vts_id, vobus, output_dir, keep_audio=keep_audio)
 
 
@@ -1043,34 +1337,55 @@ def package_tdvd_archive(source_dir, output_archive_path, extra=None):
     print(f"[package] Wrote {output_archive_path} ({total_mb:.1f} MB)")
 
 
+def _discover_vts_ids(input_path):
+    vts_ids = set()
+    for _root, _dirs, files in os.walk(input_path):
+        for f in files:
+            f_upper = f.upper()
+            if f_upper.startswith("VTS_") and (f_upper.endswith(".VOB") or f_upper.endswith(".IFO")):
+                parts = f_upper.split("_")
+                if len(parts) >= 2 and parts[1].isdigit():
+                    vts_ids.add(int(parts[1]))
+    return sorted(vts_ids) if vts_ids else [1]
+
+
 def run_conversion_to_dir(raw_input, target_dir, args):
     os.makedirs(target_dir, exist_ok=True)
     work_dir = os.path.dirname(os.path.abspath(target_dir.rstrip("/")))
     with resolve_dvd_source(raw_input, work_dir) as input_path:
         copy_ifo_and_bup(input_path, target_dir)
 
+        groups = []
+        if args.vts is None or args.vts == 0:
+            groups.append(find_dvd_files(input_path, "VIDEO_TS.VOB"))
+        if args.vts is None:
+            vts_ids = _discover_vts_ids(input_path)
+        elif args.vts != 0:
+            vts_ids = [args.vts]
+        else:
+            vts_ids = []
+        for vid in vts_ids:
+            groups.append(find_dvd_files(input_path, f"VTS_{vid:02d}_0.VOB"))
+            groups.append(find_dvd_files(input_path, f"VTS_{vid:02d}_[1-9]*.VOB"))
+        non_empty = [g for g in groups if g]
+        tracker = _ProgressTracker(
+            total_bytes=sum(_vob_bytes(g) for g in non_empty),
+            video_count=len(non_empty),
+        )
+
         if args.vts is not None:
             if args.vts == 0:
-                process_vmgm(input_path, target_dir, args.fps, args.crf, args.preset, args.sar, keep_audio=args.keep_mvob_audio)
+                process_vmgm(input_path, target_dir, args.fps, args.crf, args.preset, args.sar,
+                             keep_audio=args.keep_mvob_audio, progress=tracker)
             else:
-                process_vts(input_path, target_dir, args.vts, args.fps, args.crf, args.preset, args.tune, args.sar, keep_audio=args.keep_mvob_audio)
+                process_vts(input_path, target_dir, args.vts, args.fps, args.crf, args.preset, args.tune,
+                            args.sar, keep_audio=args.keep_mvob_audio, progress=tracker)
         else:
-            process_vmgm(input_path, target_dir, args.fps, args.crf, args.preset, args.sar, keep_audio=args.keep_mvob_audio)
-
-            vts_ids = set()
-            for root, _, files in os.walk(input_path):
-                for f in files:
-                    f_upper = f.upper()
-                    if f_upper.startswith("VTS_") and (f_upper.endswith(".VOB") or f_upper.endswith(".IFO")):
-                        parts = f_upper.split("_")
-                        if len(parts) >= 2 and parts[1].isdigit():
-                            vts_ids.add(int(parts[1]))
-
-            if not vts_ids:
-                vts_ids = {1}
-
-            for vid in sorted(vts_ids):
-                process_vts(input_path, target_dir, vid, args.fps, args.crf, args.preset, args.tune, args.sar, keep_audio=args.keep_mvob_audio)
+            process_vmgm(input_path, target_dir, args.fps, args.crf, args.preset, args.sar,
+                         keep_audio=args.keep_mvob_audio, progress=tracker)
+            for vid in vts_ids:
+                process_vts(input_path, target_dir, vid, args.fps, args.crf, args.preset, args.tune,
+                            args.sar, keep_audio=args.keep_mvob_audio, progress=tracker)
 
 
 def output_candidates(desired_path, year):

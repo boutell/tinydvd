@@ -16,6 +16,7 @@ import socket
 import struct
 import sys
 import tempfile
+import threading
 import time
 from urllib.parse import quote
 
@@ -57,7 +58,13 @@ from tinydvd_desktop_ui import (
     format_playback_time,
     parse_png_sar,
 )
-from tinydvd_library import TinyDVDLibrary, disc_id_for_path
+from tinydvd_library import (
+    IMPORT_CONVERTING,
+    IMPORT_IDLE,
+    TinyDVDLibrary,
+    disc_id_for_path,
+    parse_convert_progress,
+)
 import tinydvd_archive
 import tinydvd_mp4
 from tinydvd_web_server import TinyDVDWebServer, compute_ws_accept_key
@@ -559,9 +566,11 @@ def test_import_dvd_workflow(core: TinyDVDCore) -> None:
             assert st == 200
             status0 = json.loads(body)
             assert status0["state"] == "idle"
+            assert status0["progress_pct"] == -1
             assert status0["platform"] == sys.platform
             st, _, html_body = http_get(server, "/")
             assert st == 200 and b'id="import-source-hint"' in html_body
+            assert b'id="import-bar-track"' in html_body and b"importBarFill" in html_body
             assert b"padding-top: 75%" in html_body and b"object-fit: contain" in html_body
             assert b"movie-year-badge" not in html_body
 
@@ -572,6 +581,7 @@ def test_import_dvd_workflow(core: TinyDVDCore) -> None:
 
             status_data = poll_import_until_done(server)
             assert status_data["result_title"] == "Dune Imported"
+            assert status_data["progress_pct"] == 100
 
             st, _, body = http_get(server, "/api/library")
             assert st == 200
@@ -894,6 +904,78 @@ def test_desktop_ui_helpers(core: TinyDVDCore, tdvd_path: str) -> None:
             consumed, _, _, _ = ui.handle_event(ev, 1280, 800, False)
             assert consumed and ui.import_modal_open
             ui.close_import_modal()
+
+            # Convert progress parsing, log filtering, and Desktop UI bar rendering
+            assert parse_convert_progress("[progress] 42% | Encoding VTS_01: 42% (25:12/1:00:00, 6.2x)") == (
+                42, "Encoding VTS_01: 42% (25:12/1:00:00, 6.2x)"
+            )
+            assert parse_convert_progress("[progress] 100% | Done") == (99, "Done")
+            assert parse_convert_progress("[progress] - | Encoding VTS_01 (0:05)") == (-1, "Encoding VTS_01 (0:05)")
+            assert parse_convert_progress("normal line") is None
+
+            class _RenderSpyLib:
+                def __init__(self):
+                    self.rounded_rects: list[tuple[float, float, float, float]] = []
+                    self.texts: list[str] = []
+
+                def tdvd_desktop_get_ticks(self) -> int:
+                    return 1000
+
+                def tdvd_canvas_begin(self, ctx, draw_w, draw_h, win_w, win_h) -> int:
+                    return 1
+
+                def tdvd_canvas_rounded_rect(self, ctx, x, y, w, h, radius, sharp_bottom, *rgba) -> None:
+                    self.rounded_rects.append((float(x), float(y), float(w), float(h)))
+
+                def tdvd_canvas_text(self, ctx, text_b, x, y, w, *rest) -> float:
+                    self.texts.append(text_b.decode("utf-8", errors="replace"))
+                    return 16.0
+
+                def tdvd_canvas_measure_text(self, ctx, text_b, font_px, bold, mono) -> float:
+                    return float(len(text_b) * font_px * 0.5)
+
+                def __getattr__(self, name: str):
+                    if name.startswith("tdvd_canvas_"):
+                        return lambda *args, **kwargs: 0
+                    raise AttributeError(name)
+
+            try:
+                lib.imp_state = IMPORT_CONVERTING
+                lib.imp_active = True
+                lib.imp_progress_pct = 0
+                lib.imp_logs = []
+                assert lib._handle_convert_line(
+                    "frame=84535 fps=151 q=24.0 size=  884480kB time=00:58:45.33 bitrate=2055.3kbits/s speed=6.28x"
+                ) is None
+                assert lib.imp_logs == [] and lib.imp_progress_pct == 0
+
+                assert lib._handle_convert_line("[progress] 42% | Encoding VTS_01: 42% (25:12/1:00:00, 6.2x)") is None
+                assert lib.imp_progress_pct == 42
+                assert lib.imp_stage_msg == "Encoding VTS_01: 42% (25:12/1:00:00, 6.2x)"
+                assert lib.imp_logs == []
+
+                assert lib._handle_convert_line("=== Processing Video Title Set VTS_02 ===") is None
+                assert lib.imp_progress_pct == 42 and len(lib.imp_logs) == 1
+
+                spy_render_core = type("_RenderSpyCore", (), {"lib": _RenderSpyLib()})()
+                rui = TinyDVDDesktopUI(spy_render_core, ctypes.c_void_p(1), lib)
+                rui.import_modal_open = True
+                rui.dirty = True
+                rui.render_if_needed(1280, 800, 1280, 800, False, "", True, threading.Event())
+                assert "Importing 42%..." in spy_render_core.lib.texts, spy_render_core.lib.texts
+                bars = [r for r in spy_render_core.lib.rounded_rects if abs(r[3] - 6.0) < 0.01 and r[2] > 100.0]
+                assert len(bars) == 2, f"Expected track and fill bars, got {bars}"
+                assert abs(bars[1][2] / bars[0][2] - 0.42) < 0.02, bars
+
+                assert lib._handle_convert_line("[metadata] Looking up movie details...") is None
+                assert lib.imp_progress_pct == 99
+                assert lib._handle_convert_line("[output] Final archive: /tmp/Foo.tdvd") == "/tmp/Foo.tdvd"
+            finally:
+                lib.imp_active = False
+                lib.imp_state = IMPORT_IDLE
+                lib.imp_stage_msg = ""
+                lib.imp_progress_pct = -1
+                lib.imp_logs = []
 
             # Player HUD, Shortcuts modal & Virtual Remote tests
             spy_core = _SpyCore(core)

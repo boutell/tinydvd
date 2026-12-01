@@ -628,6 +628,22 @@
       font-size: 0.85rem;
       color: var(--text);
     }
+    .import-bar-track {
+      height: 6px;
+      border-radius: 3px;
+      background: rgba(255,255,255,0.12);
+      overflow: hidden;
+      margin-bottom: 10px;
+      display: none;
+    }
+    .import-bar-track.visible { display: block; }
+    .import-bar-fill {
+      height: 100%;
+      width: 0%;
+      background: var(--accent);
+      border-radius: 3px;
+      transition: width 0.25s ease;
+    }
     .import-exists {
       margin-top: 14px;
       padding: 12px;
@@ -850,6 +866,9 @@
         <div class="import-stage-row">
           <span id="import-stage-text">Preparing import...</span>
           <span id="import-elapsed" class="import-elapsed">00:00</span>
+        </div>
+        <div id="import-bar-track" class="import-bar-track">
+          <div id="import-bar-fill" class="import-bar-fill"></div>
         </div>
         <div id="import-error-msg" class="import-error-msg"></div>
         <pre id="import-log" class="import-log"></pre>
@@ -1813,6 +1832,8 @@
     const importProgressBox = document.getElementById('import-progress-box');
     const importStageText = document.getElementById('import-stage-text');
     const importElapsed = document.getElementById('import-elapsed');
+    const importBarTrack = document.getElementById('import-bar-track');
+    const importBarFill = document.getElementById('import-bar-fill');
     const importErrorMsg = document.getElementById('import-error-msg');
     const importLog = document.getElementById('import-log');
     const btnStartImport = document.getElementById('btn-start-import');
@@ -1871,13 +1892,18 @@
       }
 
       const isActive = (data.state === 'ripping' || data.state === 'converting' || data.active);
+      const pct = (typeof data.progress_pct === 'number' && data.progress_pct >= 0)
+        ? Math.min(100, data.progress_pct) : -1;
       if (btnOpenImport) {
-        btnOpenImport.textContent = isActive ? 'Importing DVD...' : '+ Import DVD';
+        btnOpenImport.textContent = isActive
+          ? (pct >= 0 ? 'Importing DVD (' + pct + '%)...' : 'Importing DVD...')
+          : '+ Import DVD';
       }
 
       if (data.state === 'idle' && !data.active) {
         importForm.style.display = 'block';
         importProgressBox.classList.remove('visible');
+        importBarTrack.classList.remove('visible');
         btnStartImport.style.display = 'inline-block';
         btnStartImport.disabled = false;
         btnCancelImport.style.display = 'none';
@@ -1891,6 +1917,12 @@
         importStageText.textContent = data.stage_msg || data.state;
         importStageText.style.color = (data.state === 'error') ? 'var(--danger)' : 'var(--accent)';
         importElapsed.textContent = formatTime(data.elapsed_sec || 0);
+        if (data.state !== 'error' && pct >= 0) {
+          importBarTrack.classList.add('visible');
+          importBarFill.style.width = pct + '%';
+        } else {
+          importBarTrack.classList.remove('visible');
+        }
 
         if (Array.isArray(data.logs)) {
           const wasNearBottom = (importLog.scrollTop + importLog.clientHeight + 24 >= importLog.scrollHeight);

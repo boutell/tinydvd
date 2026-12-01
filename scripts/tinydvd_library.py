@@ -180,6 +180,20 @@ def sweep_stale_work(directory: str, now: float | None = None) -> int:
 # dvdbackup --progress: "Copying Title, part 2/4: 40% done (400/1024 MiB)",
 # rewritten in place with carriage returns (which read as line breaks here)
 DVDBACKUP_PROGRESS_RE = re.compile(r"(Copying .*?\d+% done \(\d+/\d+ MiB\))")
+CONVERT_PROGRESS_RE = re.compile(r"^\[progress\]\s+(?:(\d+)%|-)\s*\|\s*(.+)$")
+FFMPEG_STATS_RE = re.compile(r"^frame=\s*\d+\s+fps=")
+
+
+def parse_convert_progress(line: str) -> tuple[int, str] | None:
+    """
+    Parse a `[progress] NN% | ...` (or `- | ...`) status line from
+    convert-to-tinydvd.py, returning (clamped_pct_or_neg1, message) or None.
+    """
+    m = CONVERT_PROGRESS_RE.match(line)
+    if not m:
+        return None
+    pct = min(99, int(m.group(1))) if m.group(1) is not None else -1
+    return pct, m.group(2).strip()[:200]
 
 
 def _tree_size(path: str) -> int:
@@ -828,6 +842,7 @@ class TinyDVDLibrary:
         self.imp_title: str = ""
         self.imp_skip_enrichment: bool = False
         self.imp_stage_msg: str = ""
+        self.imp_progress_pct: int = -1
         self.imp_error_msg: str = ""
         self.imp_result_disc_id: str = ""
         self.imp_result_disc_path: str = ""
@@ -1222,6 +1237,7 @@ class TinyDVDLibrary:
                 "source": self.imp_source,
                 "title": self.imp_title,
                 "stage_msg": self.imp_stage_msg,
+                "progress_pct": self.imp_progress_pct,
                 "error_msg": self.imp_error_msg,
                 "result_disc_id": self.imp_result_disc_id,
                 "result_disc_path": self.imp_result_disc_path,
@@ -1305,6 +1321,7 @@ class TinyDVDLibrary:
             self.imp_title = title_clean
             self.imp_skip_enrichment = bool(skip_enrichment)
             self.imp_stage_msg = "Starting import..."
+            self.imp_progress_pct = -1
             self.imp_error_msg = ""
             self.imp_result_disc_id = ""
             self.imp_result_disc_path = ""
@@ -1365,6 +1382,47 @@ class TinyDVDLibrary:
             raise RuntimeError("Import cancelled.")
         return rc
 
+    def _handle_convert_line(self, s: str) -> str | None:
+        """
+        Process one line of output from convert-to-tinydvd.py: update stage/pct
+        on `[progress]` lines without flooding imp_logs, drop stray raw ffmpeg
+        stats lines, and return a final archive path if reported.
+        """
+        prog = parse_convert_progress(s)
+        if prog is not None:
+            pct, msg = prog
+            changed = False
+            with self.import_lock:
+                if msg and self.imp_stage_msg != msg:
+                    self.imp_stage_msg = msg
+                    changed = True
+                if pct >= 0 and self.imp_progress_pct != pct:
+                    self.imp_progress_pct = pct
+                    changed = True
+            if changed:
+                self._notify_import_change()
+            return None
+        if FFMPEG_STATS_RE.match(s):
+            return None
+        self._append_log(s)
+        final_archive = None
+        if s.startswith("[output] Final archive: "):
+            final_archive = s[len("[output] Final archive: "):].strip()
+        elif s.startswith("[metadata]"):
+            with self.import_lock:
+                self.imp_stage_msg = "Looking up movie details..."
+                if self.imp_progress_pct >= 0:
+                    self.imp_progress_pct = max(self.imp_progress_pct, 99)
+        elif s.startswith("[package]"):
+            with self.import_lock:
+                self.imp_stage_msg = "Packaging .tdvd archive..."
+                self.imp_progress_pct = 99
+        elif s.startswith("=== "):
+            with self.import_lock:
+                self.imp_stage_msg = s.strip("= ").strip()[:200]
+        self._notify_import_change()
+        return final_archive
+
     def _import_worker(
         self, src: str, desired_output: str, stem: str, convert_script: str, skip_enrichment: bool,
         replace_output: str = "",
@@ -1409,9 +1467,10 @@ class TinyDVDLibrary:
                     if rip_detail[0]:
                         msg += f" - {rip_detail[0]}"
                     with self.import_lock:
-                        if self.imp_state != IMPORT_RIPPING or self.imp_stage_msg == msg:
+                        if self.imp_state != IMPORT_RIPPING or (self.imp_stage_msg == msg and self.imp_progress_pct == pct):
                             return
                         self.imp_stage_msg = msg[:200]
+                        self.imp_progress_pct = pct
                     self._notify_import_change()
 
                 def tick() -> None:
@@ -1458,6 +1517,7 @@ class TinyDVDLibrary:
             with self.import_lock:
                 self.imp_state = IMPORT_CONVERTING
                 self.imp_stage_msg = "Converting to TinyDVD (.tdvd)..."
+                self.imp_progress_pct = 0
             self._append_log(f">>> Running convert-to-tinydvd {conv_input} -> {desired_output}")
             self._notify_import_change()
 
@@ -1478,19 +1538,9 @@ class TinyDVDLibrary:
 
             def on_convert_line(s: str) -> None:
                 nonlocal final_archive
-                self._append_log(s)
-                if s.startswith("[output] Final archive: "):
-                    final_archive = s[len("[output] Final archive: "):].strip()
-                elif s.startswith("[metadata]"):
-                    with self.import_lock:
-                        self.imp_stage_msg = "Looking up movie details..."
-                elif s.startswith("[package]"):
-                    with self.import_lock:
-                        self.imp_stage_msg = "Packaging .tdvd archive..."
-                elif s.startswith("=== "):
-                    with self.import_lock:
-                        self.imp_stage_msg = s.strip("= ").strip()[:200]
-                self._notify_import_change()
+                out_path = self._handle_convert_line(s)
+                if out_path:
+                    final_archive = out_path
 
             rc = self._run_import_step(cmd, on_convert_line)
             if rc != 0:
@@ -1505,6 +1555,7 @@ class TinyDVDLibrary:
                 self.imp_state = IMPORT_DONE
                 self.imp_active = False
                 self.imp_stage_msg = "Import complete!"
+                self.imp_progress_pct = 100
                 self.imp_result_disc_id = res_id
                 self.imp_result_disc_path = final_archive
                 self.imp_result_title = res_title
@@ -1515,6 +1566,7 @@ class TinyDVDLibrary:
                 self.imp_state = IMPORT_ERROR
                 self.imp_active = False
                 self.imp_stage_msg = "Import cancelled" if self.imp_cancel_requested else "Import failed"
+                self.imp_progress_pct = -1
                 msg = str(exc)
                 if not self.imp_cancel_requested and _nearly_full(os.path.dirname(desired_output) or "."):
                     msg += " The disk is full, which is the likely cause: free up some space and try again."

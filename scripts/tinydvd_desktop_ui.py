@@ -577,6 +577,7 @@ class TinyDVDDesktopUI:
                 "active": self.lib.imp_active,
                 "elapsed_sec": elapsed,
                 "stage_msg": self.lib.imp_stage_msg,
+                "progress_pct": self.lib.imp_progress_pct,
                 "error_msg": self.lib.imp_error_msg,
                 "result_disc_id": self.lib.imp_result_disc_id,
                 "result_disc_path": self.lib.imp_result_disc_path,
@@ -1459,9 +1460,12 @@ class TinyDVDDesktopUI:
         )
 
         imp = self._read_import_snapshot()
+        imp_lbl = "+ Import DVD"
+        if imp["active"]:
+            imp_lbl = f"Importing {imp['progress_pct']}%..." if imp["progress_pct"] >= 0 else "Importing..."
         self._draw_button(
             self.r_open_import,
-            "Importing..." if imp["active"] else "+ Import DVD",
+            imp_lbl,
             True,
             False,
             (not self.import_modal_open) and self.r_open_import.contains(self.mouse_x, self.mouse_y),
@@ -1775,6 +1779,7 @@ class TinyDVDDesktopUI:
         active = imp["active"]
         elapsed = imp["elapsed_sec"]
         stage_msg = imp["stage_msg"]
+        progress_pct = imp["progress_pct"]
         err_msg = imp["error_msg"]
         log_concat = "\n".join(imp["logs"])
 
@@ -1896,6 +1901,19 @@ class TinyDVDDesktopUI:
                 )
 
                 log_y = cur_y + 36.0
+                if (not is_err) and progress_pct >= 0:
+                    bar_w = iw - 24.0
+                    self.core.lib.tdvd_canvas_rounded_rect(
+                        self.ctx, ix + 12.0, log_y, bar_w, 6.0, 3.0, 0,
+                        1.0, 1.0, 1.0, 0.14, 0.0, 0.0, 0.0, 0.0, 0.0
+                    )
+                    fill_w = bar_w * (max(0.0, min(100.0, float(progress_pct))) / 100.0)
+                    if fill_w > 0.5:
+                        self.core.lib.tdvd_canvas_rounded_rect(
+                            self.ctx, ix + 12.0, log_y, max(fill_w, 6.0), 6.0, 3.0, 0,
+                            0.40, 0.99, 0.95, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0
+                        )
+                    log_y += 14.0
                 if is_err and display_err:
                     lines = 2 if conflict else 1
                     self.core.lib.tdvd_canvas_rounded_rect(

@@ -9,8 +9,11 @@ Validates:
 5. Verbatim preservation of NV_PCK and SPU sectors (and optional audio preservation).
 """
 
+import contextlib
 import importlib
+import io
 import os
+import shutil
 import sys
 import tempfile
 import struct
@@ -240,6 +243,7 @@ def main():
 
     test_audio_streams()
     test_multi_vob_segmentation()
+    test_progress_reporting()
 
     print("\nAll Transcoder integration tests passed successfully!")
 
@@ -346,11 +350,70 @@ def test_multi_vob_segmentation():
         assert len(segs) == 4
         assert sum(1 for s in segs[1:] if s.get("pts_reset")) == 3
         work = transcoder.work_path(d, "VTS_01_VIDEO.mp4")
-        transcoder.transcode_video([reset_vob], None, work, crf=30, preset="veryfast", segments=segs, is_menu=False, audio_ids=[0x80])
+        seg_out, seg_err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(seg_out), contextlib.redirect_stderr(seg_err):
+            transcoder.transcode_video([reset_vob], None, work, crf=30, preset="veryfast", segments=segs, is_menu=False, audio_ids=[0x80])
+        seg_logs = seg_out.getvalue()
+        assert "[progress] " in seg_logs and "frame=" not in seg_logs and "frame=" not in seg_err.getvalue(), (
+            f"Unexpected segmented transcode logs: {seg_logs!r} / {seg_err.getvalue()!r}"
+        )
         transcoder.finish_video(work, d, "VTS_01_VIDEO.mp4")
         dur = _ffprobe_duration(os.path.join(d, "VTS_01_VIDEO.mp4"))
         assert 3.85 <= dur <= 4.15, f"Expected ~4.0s duration after 3 PTS resets, got {dur:.3f}s"
         print(f"Multi-VOB PTS-reset segmentation & full duration ({dur:.2f}s): OK")
+
+
+def test_progress_reporting():
+    """Percentage formatting, byte-weighted multi-VTS tracking, and quiet ffmpeg progress."""
+    assert transcoder._format_duration(0) == "0:00"
+    assert transcoder._format_duration(59) == "0:59"
+    assert transcoder._format_duration(65) == "1:05"
+    assert transcoder._format_duration(3661) == "1:01:01"
+
+    assert transcoder._parse_ffmpeg_time_us({"out_time_us": "1500000", "out_time": "00:00:01.500000"}) == 1.5
+    assert transcoder._parse_ffmpeg_time_us({"out_time_us": "N/A", "out_time": "01:02:03.5"}) == 3723.5
+    assert transcoder._parse_ffmpeg_time_us({"out_time_us": "-10"}) is None
+    assert transcoder._parse_ffmpeg_time_us({"out_time_us": "N/A", "out_time": "N/A"}) is None
+
+    assert transcoder._format_ffmpeg_speed("6.28x") == "6.3x"
+    assert transcoder._format_ffmpeg_speed("12.4x") == "12x"
+    assert transcoder._format_ffmpeg_speed("N/A") == ""
+    assert transcoder._format_ffmpeg_speed("0.01x") == ""
+
+    s1 = io.StringIO()
+    t1 = transcoder._ProgressTracker(total_bytes=1000, video_count=1, stream=s1, is_tty=False)
+    t1.report("VTS_01", 1000, 60.0, 120.0, speed="6.3x", force=True)
+    assert s1.getvalue().strip() == "[progress] 50% | Encoding VTS_01: 50% (1:00/2:00, 6.3x)", s1.getvalue()
+
+    s2 = io.StringIO()
+    t2 = transcoder._ProgressTracker(total_bytes=2000, video_count=2, stream=s2, is_tty=False)
+    t2.report("VTS_01", 1000, 50.0, 100.0, force=True)
+    t2.finish_unit(1000)
+    t2.report("VTS_02", 1000, 100.0, 100.0, force=True)
+    lines = s2.getvalue().splitlines()
+    assert lines[0].startswith("[progress] 25% | Encoding 25% - VTS_01 50%"), lines
+    assert lines[1].startswith("[progress] 99% | "), lines
+
+    with tempfile.TemporaryDirectory() as d:
+        mpg1 = os.path.join(d, "part1.mpg")
+        mpg2 = os.path.join(d, "part2.mpg")
+        subprocess.run([
+            "ffmpeg", "-v", "error", "-nostdin", "-y",
+            "-f", "lavfi", "-i", "color=c=green:s=720x480:r=30000/1001:d=1.0",
+            "-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo",
+            "-t", "1.0", "-target", "ntsc-dvd", "-ac", "2", mpg1
+        ], check=True)
+        shutil.copyfile(mpg1, mpg2)
+        work = transcoder.work_path(d, "VTS_01_VIDEO.mp4")
+        segs = [{"duration_sec": 2.0, "base_time_sec": 0.0, "vobu_count": 2, "pts_reset": False}]
+        out_buf, err_buf = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
+            transcoder.transcode_video([mpg1, mpg2], None, work, crf=30, preset="veryfast", segments=segs, is_menu=False, audio_ids=[0x80])
+        logs = out_buf.getvalue()
+        errs = err_buf.getvalue()
+        assert "[progress] " in logs and "frame=" not in logs and "frame=" not in errs, f"Unexpected full-title logs: {logs!r} / {errs!r}"
+        assert "[transcode] Encoded work_VTS_01_VIDEO" in logs, logs
+    print("Progress formatting, tracking, and quiet ffmpeg output: OK")
 
 
 if __name__ == "__main__":
