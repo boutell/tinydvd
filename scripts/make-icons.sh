@@ -23,6 +23,27 @@ render() {
     local size="$1" out="$2" src="$BIG"
     if [[ "$size" -le 64 ]]; then src="$SMALL"; fi
     sips -s format png -z "$size" "$size" "$src" --out "$out" >/dev/null
+    strip_png_metadata "$out"
+}
+
+# sips writes an eXIf chunk after the image data. Linux image loaders are
+# stricter about chunk order than macOS's, and GNOME Shell can show a blank
+# box instead of such an icon. Keep only what's needed to draw the image.
+strip_png_metadata() {
+    python3 - "$1" <<'PY'
+import struct, sys
+path = sys.argv[1]
+data = open(path, "rb").read()
+keep = {b"IHDR", b"PLTE", b"tRNS", b"sRGB", b"IDAT", b"IEND"}
+out, i = [data[:8]], 8
+while i < len(data):
+    length, kind = struct.unpack(">I4s", data[i:i + 8])
+    end = i + 12 + length
+    if kind in keep:
+        out.append(data[i:end])
+    i = end
+open(path, "wb").write(b"".join(out))
+PY
 }
 
 mkdir -p "${ICONS}/png"
