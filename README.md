@@ -1,5 +1,7 @@
 # TinyDVD
 
+A [boutell](https://boutell.dev) jawn
+
 **TinyDVD shrinks DVDs to roughly 2GB, preserving quality without losing the original menus, special features and director commentaries.**
 
 Each DVD becomes a `tdvd` file. The TinyDVD application provides both native and web-based players. The web player is a simple standalone webserver. You can stream DVDs from your home server over tailscale, menus, special features and all. I've tried it successfully from hotel rooms.
