@@ -20,7 +20,7 @@ Each DVD becomes a `tdvd` file. The TinyDVD application provides both native and
 ./install
 ```
 
-`sudo` is used to install missing dependencies and put the binary in place. If you're concerned, see below for manual installation instructions or review the script.
+The script will ask for `sudo` permission to install missing dependencies and put the binary in place. If you're concerned, see below for manual installation instructions or review the script.
 
 ## Quick usage guide
 
