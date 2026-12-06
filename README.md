@@ -1,70 +1,154 @@
 # TinyDVD
 
-TinyDVD converts a whole DVD into a single `.tdvd` file, typically 1.5–2 GB instead of 7–8 GB, and plays it back with its menus, extras, chapters, audio tracks, subtitles and closed captions intact.
+TinyDVD shrinks DVDs to roughly 2GB without losing the original menus, special features and director commentaries.
 
-Video is re-encoded to H.264 and audio to AAC; the disc's navigation tables, menu highlights and subpicture streams stay in small `.mvob` files alongside them. Everything lives in one uncompressed archive that both the desktop player (macOS and Linux) and the built-in web player read directly in place, with no unpacking or second copy of the video.
-
-- **Whole disc, one file:** root menus, animated transitions, scene selection, bonus features, chapters, multiple audio tracks, subtitles and closed captions are preserved in a single `.tdvd` (or `.tinydvd`) file.
-- **Desktop and web players:** browse and search your library by title, director, cast, genre or year, import discs straight from a drive, folder or `.iso`, or stream the same `.tdvd` files to browsers on your network with `tinydvd --serve`.
-- **Keyboard, mouse and virtual remote:** click menu buttons directly, navigate with arrow keys or the toggleable on-screen remote, seek along the timeline, and switch chapters, audio tracks and subtitles with on-screen feedback.
+Each DVD becomes a `tdvd` file. The TinyDVD application provides both native and web-based players. The web player is a simple standalone webserver. You can stream DVDs from your home server over tailscale, menus, special features and all. I've tried it successfully from hotel rooms.
 
 ![TinyDVD desktop library](docs/screenshots/desktop-library.png)
 
 ![Interactive DVD menu playback with controls and virtual remote](docs/screenshots/player-menu.png)
 
----
+## Requirements
 
-## 1. How to Install It
+**MacOS or Linux.** The Linux install script was tested on Debian and should also work on Ubuntu. There is untested support for other distributions as well. Let me know your findings and, hopefully, send PRs.
 
-### What you need first
+**Homebrew, for MacOS.** The install script will install the xcode dev tools if you don't have them yet.
 
-- **macOS:** [Homebrew](https://brew.sh). Its installer also installs Apple's Xcode Command Line Tools (the C compiler) if you don't have them; you can also install those yourself with `xcode-select --install`. Everything else (CMake, mpv, SDL2, Cairo, Pango, FFmpeg, Python 3.12) is installed through Homebrew for you.
-- **Linux:** Debian/Ubuntu, Fedora/RHEL or Arch Linux, and an account that can use `sudo`. The packages are installed for you.
-
-### Install
+## Quick install guide
 
 ```bash
 ./install
 ```
 
-This installs any missing dependencies (with `scripts/install-deps.sh`), builds TinyDVD, then installs it under `/usr/local`. Writing there needs administrator rights, so it asks for your password, after saying exactly what it will write. You get:
+`sudo` is used to install missing dependencies and put the binary in place. If you're concerned, see below for manual installation instructions or review the script.
 
-- **On macOS:**
-  - **TinyDVD.app** in `/Applications`, which shows up in Launchpad, Spotlight and the Dock with its own icon. Opening it shows your movie library (`~/Movies`).
-  - `.tdvd` and `.tinydvd` files open in TinyDVD when you double-click them in Finder, and show the TinyDVD disc icon. (Finder doesn't show each disc's own thumbnail; that would need a Quick Look extension, which TinyDVD doesn't have yet.)
-  - The `tinydvd`, `convert-to-tinydvd`, `tinydvd-set-thumbnail` and `tinydvd-thumbnailer` commands in `/usr/local/bin`.
-- **On Linux:**
-  - The same commands in `/usr/local/bin`, and a TinyDVD entry in your applications menu.
-  - The `video/x-tinydvd` file type for `*.tdvd` and `*.tinydvd`, with TinyDVD as its default app, so double-clicking one plays it.
-  - The application and file icons, and a thumbnailer, so GNOME Files (Nautilus) shows each disc's embedded thumbnail (see `tinydvd-set-thumbnail` below). If GNOME Files was already open, restart it with `nautilus -q` to see them.
-  - Everything goes under `/usr/local` because GNOME runs thumbnailers in a sandbox that can't see your home folder, so a thumbnailer installed in `~/.local` never runs.
+## Quick usage guide
 
-#### Encrypted DVDs (optional)
+* Launch the `tinydvd` application, which should appear normally in your Linux desktop (and your `PATH`), and in `Applications` on MacOS.
+* Click the Import button.
+* Put a DVD in the drive.
+* Import it. (Much time passes)
+* The TinyDVD appears in the application's film library.
 
-Most commercial DVDs are CSS-encrypted. To rip them straight from a drive you need `dvdbackup` and `libdvdcss`, the standard open-source decryption library that VLC also uses. Whether you may use it depends on where you live, so it's your choice. If they aren't already installed, `./install` asks once (y/N, default no) and installs them from your platform's usual packages. You don't have to compile anything yourself:
+By convention, `.tdvd` files are kept in `~/Movies` (on a Mac) or `~/Videos` (on Linux). The `tinydvd` app lists them for you, with a nice search interface. `tinydvd` also arranges things so that you can double-click these from the desktop to launch the player.
 
-- **macOS:** Homebrew's `dvdbackup`, which brings `libdvdcss` with it.
-- **Debian / Ubuntu:** `dvdbackup` and `libdvd-pkg`, which downloads and builds `libdvdcss` for you. It's in Debian's `contrib` section or Ubuntu's `multiverse` repository; if that isn't enabled, `./install` tells you how to turn it on.
-- **Fedora:** `dvdbackup` and `libdvdcss` from [RPM Fusion](https://rpmfusion.org/Configuration) (its "tainted" repository, which `./install` enables). If RPM Fusion itself isn't set up yet, `./install` points you to its one-time setup.
-- **Arch:** `dvdbackup` and `libdvdcss` from the official repositories.
+## Web player usage guide
 
-`./install --with-libdvdcss` installs them without asking (and adds them later if you said no the first time); `--without-libdvdcss` skips the question. Without them, TinyDVD still plays `.tdvd` files and imports ripped `VIDEO_TS` folders, unencrypted `.iso` images and unencrypted discs.
-
-Importing a disc from a drive needs up to about one and a half times the disc's size free (at most roughly 13 GB) in your library folder while it works. The ripped copy is deleted as soon as it's converted, and when the import is done only the `.tdvd` remains, usually 20–35% of the disc's size. TinyDVD checks the free space before it starts, and it deletes its working files whether the import finishes, fails or is cancelled.
-
-An import is named after the disc's label unless you type a title. If your library already has a TinyDVD by that name, the import asks first, naming the file: **Replace** it, or **Keep Both** (the new one gets the year or a number added, like `Dune (2).tdvd`). Nothing is replaced without that answer. The converter on its own does the same: it asks in a terminal, takes `--replace`, and otherwise keeps both.
-
-#### Other options
-
-To install somewhere you can write without `sudo`, use `./install --prefix ~/.local` (on macOS the app then goes in `~/Applications`; choose another folder with `--app-dir`). To remove everything again:
+1. **Start the server:**
 
 ```bash
-./install --uninstall
+# Serve your videos folder to this computer only (http://localhost:8080):
+tinydvd --serve
+
+# Let other devices on your network connect too:
+tinydvd --serve --bind 0.0.0.0
+
+# Serve a different folder, not ~/Movies or ~/Videos
+tinydvd --serve /path/to/movies
 ```
 
-(Add `--prefix` if you installed with one.) This removes TinyDVD's commands, its runtime folder, and the app or desktop entries. It checks each command and the app are the ones `./install` put there before deleting them. It leaves your movies, your settings (including the web password) and every package TinyDVD uses, such as FFmpeg, mpv, Python, `dvdbackup` and `libdvdcss`, since other programs may need them.
+Note that the web player also has an Import button and a movie directory. This is handy if you want to install it on a headless server.
 
-### Building Without Installing
+Want to use it from somewhere else? The web player doesn't support HTTPS, and I don't really recommend exposing it to the Internet directly. Instead, access it via Tailscale.
+
+### Running the web player in the background
+
+**To keep it running all the time (Linux with systemd: Ubuntu, Debian, ...)
+
+** `./install` adds a `tinydvd-web-service` command:
+```bash
+tinydvd-web-service enable                      # your videos folder, every network, port 8080
+tinydvd-web-service enable --port 9000 --library /srv/movies --bind 127.0.0.1
+tinydvd-web-service status
+tinydvd-web-service disable
+```
+
+It installs a system service, `tinydvd-web`, that starts at boot. The service runs as you, never as root, with your files and your web password. Installing it needs administrator rights, so `enable` and `disable` ask for your password through `sudo` (from a root shell, use `--user <name>`). Unlike `tinydvd --serve`, the service listens on every network by default (`--bind 0.0.0.0`), because a server only this computer can reach isn't much use. Settings you leave out keep their current values. They're saved in `~/.config/tinydvd/web-service.conf`; if you edit that file by hand, run `sudo systemctl restart tinydvd-web` afterwards.
+
+To view the logs: `journalctl -u tinydvd-web`
+
+`tinydvd-web-service enable` prints the password, but the service doesn't write it to the log. 
+
+`./install --uninstall` both stops and removes the service.
+
+Use `enable` again after upgrades.
+
+## Player Controls
+
+It should be intuitive, but here's the stuff that will speed you up:
+
+| Key / Input | Action |
+| --- | --- |
+| **Arrow Keys** (`↑` `↓` `←` `→`) *(in Menu)* | Navigate interactive DVD menu buttons |
+| **Enter** / **Space** *(in Menu)* | Activate ("click") highlighted menu button |
+| **Mouse Move / Left Click** | Hover and click DVD menu buttons directly (the cursor hides after 2 seconds without mouse activity) |
+| **Left / Right Arrow** (`←` `→`) *(in Clip)* | Seek **-10s / +10s** along the clip timeline |
+| **Shift + Left / Right** (`⇧←` `⇧→`) | Seek **-60s / +60s** (-1 min / +1 min) along the clip timeline |
+| **Down / Up Arrow** (`↓` `↑`) *(in Clip)* | Seek **-60s / +60s** (-1 min / +1 min) along the clip timeline |
+| **`,` / `.`** *(Comma / Period)* | Seek **-10s / +10s** along the clip timeline |
+| **`0` – `9`** | Jump directly to **0% – 90%** of the current clip's timeline |
+| **`[` / `]`** or **PageUp / PageDown** | Jump to **Previous / Next Chapter** |
+| **`C`** or **`S`** | Toggle / cycle **Closed Captions & Subtitles** (`Off` → `Track 1 [CC/SDH]` → `Track 2` → … → `Off`) |
+| **`A`** | Cycle **Audio** tracks (`Track 1` → `Track 2` → …) |
+| **Space** *(in Clip / BOV title)* | Toggle playback pause (in a DVD menu, activates highlighted button) |
+| **M** | Return to DVD Root Menu |
+| **Escape** | Go up a menu level (or exit if at root menu) |
+| **R** | Toggle on-screen virtual remote (`▲ ▼ ◄ ►`, `OK`, `Menu`, `Esc`) |
+| **`?`** | Toggle keyboard shortcuts help overlay |
+| **F** | Toggle Fullscreen |
+| **Q** / **Ctrl-C** | Quit |
+
+`tinydvd --help` prints the same list. Both the desktop player HUD and the web player also provide on-screen playback controls, mute, a seek bar, a virtual remote, and the `?` shortcuts modal.
+
+## You can stop reading now
+
+That's what you most likely need to know. Read on if you want to know more.
+
+## But why did you build this in 2026?
+
+My household has taken a renewed interest in owning my own media. But we don't want a stack of easily scratched physical media in the living room. So I blew the dust off Handbrake and started ripping the DVDs we legally own.
+
+This went great until my household discovered we only had the movie. No special features, no commentaries, et cetera. I had underrated the value of DVDs *as an experience.*
+
+So I looked at my options. I could back up an entire DVD image and play that, but that takes ~6GB due to inefficient MPEG2 compression. I could convert all of the tracks, not just the main film, but that doesn't give you track titles or a menu. I could, throw AI at every DVD and create a menu by asking it to read the subtitles... and that's a cool idea someone might build... but I wanted the original DVD experience.
+
+So I asked myself: why hasn't this already been done?
+
+Because a DVD is not what you think it is. There is no XML file announcing the track titles and calling out all the buttons and what they do. There is no map. It is all territory.
+
+A DVD is a program written for a virtual machine. Think "Atari 2600 with video duct-taped to it." Every half-second of that DVD can have code associated with it. The audio, video, and code are married to one another. The menu buttons are painted and their interactions handled on the fly by the VM code.
+
+The creators of Handbrake and similar rippers saw this mess and said: that's a mess. But we can still spot the movie. It's the biggest track.
+
+So that's how Handbrake and similar tools find the movie and start converting it to something more svelte, like H.264. And that's where their quest ends.
+
+Sensible people would be happy with that. But I wanted those damn menus, special features and commentaries in a smaller format. So I came up with an alternative solution.
+
+## Yeah but... 2026?
+
+To point out the obvious: AI made this project practical. That's why 2026. But it still ate plenty of spare time. Software projects are 90% debugging, testing and refining and only 10% "main battle operations."
+
+## What about Blu-Ray?
+
+I don't have a Blu-Ray player. But at first glance they are structured quite differently, and they already use H.264, so you wouldn't gain much by giving them a similar treatment.
+
+## How it works
+
+TinyDVD converts a DVD's `MOB` files to a slimmed-down `mvob` format. Each half-second of an `mvob` file contains all of the same metadata as before, plus a *pointer* into an `mkv` video file in sleek, (relatively) modern H.264 format.
+
+To keep playback smooth, the TinyDVD player app pays attention to whether a seek is actually required between half-second intervals. If there is no jump needed, TinyDVD lets the `mkv` keep playing smoothly. If a seek is needed, the player seeks.
+
+So a `tdvd` file is just an uncompressed `zip` file in the same format as a DVD, except with `mvob` rather than `MOB` and an `mkv` file to stand alongside each `mvob`. Problem solved.
+
+`tdvd` files also contain a JSON manifest file for metadata like the film title, year, director and cast members. This allows for convenient search.
+
+## Why H.264? Why not compress it even more?
+
+Even though it is lossy, H.264 is a good match for preserving the original quality of MPEG2 nearly intact while saving enough space to be a big help. And since DVDs are pretty low-resolution to start with, I hate to throw out even more information. But I'm curious to hear about any experiments you might try with other formats, especially with regard to quality.
+
+## Advanced Stuff
+
+### Manual Installation and Development
 
 For working on TinyDVD itself, install the dependencies and build in place:
 
@@ -129,89 +213,6 @@ None of this is needed to build TinyDVD, play `.tdvd` files, or import ripped `V
 </details>
 
 This builds the player at `./build/tinydvd`, which runs straight from the source tree.
-
----
-
-## 2. How to Use It in Practice
-
-### Common End-to-End Linux Desktop Use Cases
-
-Two common ways to go from a physical disc to watching it:
-
-#### Recipe 1: "How do I just import a DVD and put it with my other videos?"
-
-1. **Rip the physical disc into `./rips`:**
-   Linux optical disc drives are well-known as `/dev/sr0` (often symlinked as `/dev/cdrom` or `/dev/dvd`). The `./rips` folder in this repository is already `.gitignore`d, making it the perfect temporary staging ground:
-   ```bash
-   mkdir -p ./rips
-   dvdbackup -M -i /dev/sr0 -o ./rips
-   ```
-   *Note: `dvdbackup -M` creates a folder inside `./rips` matching the disc's volume label (e.g. `./rips/DUNE`).*
-
-2. **Convert directly to a `.tdvd` file in `~/Videos`:**
-   Convert the ripped folder into a single, self-contained `.tdvd` archive saved directly to your standard `~/Videos` directory:
-   ```bash
-   ./scripts/convert-to-tinydvd ./rips/DUNE ~/Videos/Dune.tdvd
-   ```
-   - **Movie details:** By default the converter looks up the director, cast, genres, year and a plot summary. It sends only the title (and year, if the file name has one) to Wikidata and Wikipedia, plus TMDb or OMDb if you give it your own API key. Pass `--skip-enrichment` to turn this off. See [Movie metadata](#movie-metadata-tinydvd_metadatapy).
-   - **Automatic Thumbnail:** An optimal menu thumbnail is embedded automatically so GNOME Files / Nautilus displays rich cover art.
-   - **Clean up the raw rip:** Once conversion finishes, delete the temporary raw rip to reclaim space:
-     ```bash
-     rm -rf ./rips/DUNE
-     ```
-
-3. **Browse and play in Videos:**
-   Open your `~/Videos` folder in your file manager (e.g. GNOME Files / Nautilus):
-   ```bash
-   xdg-open ~/Videos
-   ```
-   The `.tdvd` file appears right alongside your other media files with its generated video thumbnail. Simply double-click it to play in `tinydvd` (if you ran `./install`), or run:
-   ```bash
-   tinydvd ~/Videos/Dune.tdvd
-   ```
-
----
-
-#### Recipe 2: "How do I just serve my tinydvds with the web player?"
-
-To stream your collection to a web browser, tablet, phone or smart TV:
-
-1. **Start the server:**
-   ```bash
-   # Serve your videos folder to this computer only (http://localhost:8080):
-   tinydvd --serve
-
-   # Let other devices on your network connect too:
-   tinydvd --serve --bind 0.0.0.0
-
-   # Serve a different folder:
-   tinydvd --serve /path/to/movies
-   ```
-   Like the desktop player, it uses your videos folder by default (`~/Movies` on macOS, `~/Videos` or your desktop's configured Videos folder on Linux), and prints which folder it's serving.
-   The web player asks for a password. On first run `tinydvd` makes a random one, saves it in your config folder (`~/.config/tinydvd/web-password` on Linux, `~/Library/Application Support/tinydvd/web-password` on macOS) and prints it when the server starts. To choose your own, put it in that file, or set `TINYDVD_WEB_PASSWORD`, or pass `--web-password-file`.
-
-   The server speaks plain HTTP. That's fine at home; don't expose it to the internet without a TLS reverse proxy in front.
-
-   **Keep it running all the time (Linux with systemd: Ubuntu, Debian, ...).** `./install` adds a `tinydvd-web-service` command:
-   ```bash
-   tinydvd-web-service enable                      # your videos folder, every network, port 8080
-   tinydvd-web-service enable --port 9000 --library /srv/movies --bind 127.0.0.1
-   tinydvd-web-service status
-   tinydvd-web-service disable
-   ```
-   It installs a system service, `tinydvd-web`, that starts at boot. The service runs as you, never as root, with your files and your web password. Installing it needs administrator rights, so `enable` and `disable` ask for your password through `sudo` (from a root shell, use `--user <name>`). Unlike `tinydvd --serve`, the service listens on every network by default (`--bind 0.0.0.0`), because a server only this computer can reach isn't much use. Settings you leave out keep their current values. They're saved in `~/.config/tinydvd/web-service.conf`; if you edit that file by hand, run `sudo systemctl restart tinydvd-web` afterwards. Logs: `journalctl -u tinydvd-web`. `enable` prints the password, but the service doesn't write it to the log. `./install --uninstall` stops and removes the service too.
-
-2. **Graceful Tolerance of Non-TinyDVD Files:**
-   You do not need to separate your `.tdvd` files into their own isolated folder. TinyDVD expands `~` automatically and scans `~/Videos`, **tolerating and silently ignoring** any non-TinyDVD files (such as `.mp4`, `.mkv`, `.avi`, `.srt`, or downloads) and other subdirectories. Only `.tdvd` archives (and unpacked TinyDVD folders) are added to the library catalog.
-
-3. **Watch in your browser:**
-   Open `http://localhost:8080` (or `http://<your-ip>:8080` from another device, if you used `--bind 0.0.0.0`). You can:
-   - Import DVDs from the browser, if you started the server with `--allow-web-import`. This is off by default because it lets anyone who has the password run the ripping and conversion tools on any path the server can read. With it on, **"+ Import DVD"** rips, converts and adds a disc (from an optical drive, mounted disc, folder or `.iso`) to your library.
-   - Search your catalog live by **actor, director, genre, title, or year**.
-   - Click any card to launch the interactive DVD player in full cinema mode.
-   - Enjoy multi-session isolation: multiple family members or tabs can watch different movies or menus at the same time without interfering with each other.
-
----
 
 ### Step-by-Step Manual Workflow
 
@@ -298,7 +299,7 @@ You can stream any `.tdvd` movie or an entire folder of movies to modern web bro
 
 ### Movie Metadata (`tinydvd_metadata.py`)
 
-To add cast, directors, release years and plot summaries to `.tdvd` files you already have:
+To add refreshed cast, directors, release years and plot summaries to `.tdvd` files you already have:
 
 ```bash
 # Look up one movie:
@@ -360,34 +361,7 @@ You can embed or update thumbnails in existing `.tdvd` archives at any time, wit
 ./scripts/tinydvd-set-thumbnail --force --time 00:10:00 ./tinydvds/MY_MOVIE.tdvd
 ```
 
-### Player Controls
-
-| Key / Input | Action |
-| --- | --- |
-| **Arrow Keys** (`↑` `↓` `←` `→`) *(in Menu)* | Navigate interactive DVD menu buttons |
-| **Enter** / **Space** *(in Menu)* | Activate ("click") highlighted menu button |
-| **Mouse Move / Left Click** | Hover and click DVD menu buttons directly (the cursor hides after 2 seconds without mouse activity) |
-| **Left / Right Arrow** (`←` `→`) *(in Clip)* | Seek **-10s / +10s** along the clip timeline |
-| **Shift + Left / Right** (`⇧←` `⇧→`) | Seek **-60s / +60s** (-1 min / +1 min) along the clip timeline |
-| **Down / Up Arrow** (`↓` `↑`) *(in Clip)* | Seek **-60s / +60s** (-1 min / +1 min) along the clip timeline |
-| **`,` / `.`** *(Comma / Period)* | Seek **-10s / +10s** along the clip timeline |
-| **`0` – `9`** | Jump directly to **0% – 90%** of the current clip's timeline |
-| **`[` / `]`** or **PageUp / PageDown** | Jump to **Previous / Next Chapter** |
-| **`C`** or **`S`** | Toggle / cycle **Closed Captions & Subtitles** (`Off` → `Track 1 [CC/SDH]` → `Track 2` → … → `Off`) |
-| **`A`** | Cycle **Audio** tracks (`Track 1` → `Track 2` → …) |
-| **Space** *(in Clip / BOV title)* | Toggle playback pause (in a DVD menu, activates highlighted button) |
-| **M** | Return to DVD Root Menu |
-| **Escape** | Go up a menu level (or exit if at root menu) |
-| **R** | Toggle on-screen virtual remote (`▲ ▼ ◄ ►`, `OK`, `Menu`, `Esc`) |
-| **`?`** | Toggle keyboard shortcuts help overlay |
-| **F** | Toggle Fullscreen |
-| **Q** / **Ctrl-C** | Quit |
-
-`tinydvd --help` prints the same list. Both the desktop player HUD and the web player also provide on-screen playback controls, mute, a seek bar, a virtual remote, and the `?` shortcuts modal.
-
----
-
-## 3. Technical Details (Under the Hood)
+## More Technical Details (Under the Hood)
 
 ### System Architecture
 
