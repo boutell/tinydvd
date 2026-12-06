@@ -1,6 +1,6 @@
 # TinyDVD
 
-A [boutell](https://boutell.dev) jawn
+*A [boutell](https://boutell.dev) jawn*
 
 **TinyDVD shrinks DVDs to roughly 2GB, preserving quality without losing the original menus, special features and director commentaries.**
 
