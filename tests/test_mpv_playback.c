@@ -213,7 +213,20 @@ int main(int argc, char **argv) {
     EXPECT(text && strstr(text, "SECOND CAPTION"), "closed captions after the menu: at %.1f s, mpv shows \"%s\"",
            prop_double("time-pos", -1), text ? text : "(none)");
     mpv_free(text);
-    printf("Closed captions show in mpv, and stay on through the menu: OK\n");
+    /* Turned off, they stay off through the menu too: mpv mustn't choose the
+     * caption track itself when the title's video loads again */
+    dvd_vm_bridge_cycle_subtitles(vm);
+    pump(0.3);
+    dvd_vm_bridge_menu(vm);
+    pump(1.5);
+    dvd_vm_bridge_right_button(vm);
+    pump(0.3);
+    dvd_vm_bridge_activate_button(vm);
+    pump(4.0);
+    codec = prop_str("current-tracks/sub/codec");
+    EXPECT(!codec, "closed captions came back on after the menu (%s)", codec ? codec : "");
+    mpv_free(codec);
+    printf("Closed captions show in mpv, and stay on, or off, through the menu: OK\n");
 
     mpv_free(title_path);
     dvd_vm_bridge_stop(vm);

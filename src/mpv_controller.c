@@ -95,6 +95,10 @@ struct mpv_controller {
     atomic_bool needs_render;
     /* Audio track to (re)apply once the next file has loaded */
     atomic_int pending_aid;
+    /* Subtitle track the VM chose (0 for none). mpv goes back to choosing for
+     * itself with each file, and a video's closed caption track only appears
+     * once it starts decoding, so this is applied again on both */
+    atomic_int pending_sid;
     /* Display aspect of the current video (width / height) x 10000, 0 if unknown */
     atomic_int display_aspect_e4;
     /* Current file duration in milliseconds, 0 if unknown */
@@ -180,16 +184,21 @@ static void mpv_op_set_audio_track(void *ctx, int aid) {
     send_aid_property_internal(ctrl->mpv, aid);
 }
 
+static void send_sid_property_internal(mpv_handle *mpv, int sid) {
+    if (sid <= 0) {
+        const char *val = "no";
+        mpv_set_property_async(mpv, 0, "sid", MPV_FORMAT_STRING, &val);
+    } else {
+        int64_t track_id = (int64_t)sid;
+        mpv_set_property_async(mpv, 0, "sid", MPV_FORMAT_INT64, &track_id);
+    }
+}
+
 static void mpv_op_set_subtitle_track(void *ctx, int sid) {
     mpv_controller_t *ctrl = (mpv_controller_t *)ctx;
     if (!ctrl || !ctrl->mpv) return;
-    if (sid <= 0) {
-        const char *val = "no";
-        mpv_set_property_async(ctrl->mpv, 0, "sid", MPV_FORMAT_STRING, &val);
-    } else {
-        int64_t track_id = (int64_t)sid;
-        mpv_set_property_async(ctrl->mpv, 0, "sid", MPV_FORMAT_INT64, &track_id);
-    }
+    atomic_store(&ctrl->pending_sid, sid > 0 ? sid : 0);
+    send_sid_property_internal(ctrl->mpv, sid);
 }
 
 static void mpv_op_osd_message(void *ctx, const char *msg) {
@@ -232,6 +241,7 @@ mpv_controller_t *mpv_controller_init(void *(*get_proc_address)(void *, const ch
     atomic_init(&ctrl->needs_render, false);
     atomic_init(&ctrl->pending_aid, 1);
     atomic_init(&ctrl->display_aspect_e4, 0);
+    atomic_init(&ctrl->pending_sid, 0);
     atomic_init(&ctrl->duration_ms, 0);
     atomic_init(&ctrl->muted, false);
 
@@ -272,6 +282,7 @@ mpv_controller_t *mpv_controller_init(void *(*get_proc_address)(void *, const ch
     mpv_observe_property(ctrl->mpv, 4, "eof-reached", MPV_FORMAT_FLAG);
     mpv_observe_property(ctrl->mpv, 5, "duration", MPV_FORMAT_DOUBLE);
     mpv_observe_property(ctrl->mpv, 6, "mute", MPV_FORMAT_FLAG);
+    mpv_observe_property(ctrl->mpv, 7, "track-list/count", MPV_FORMAT_INT64);
 
     /* Register the tdvd:// protocol, which reads a byte range of a .tdvd file in place */
     mpv_stream_cb_add_ro(ctrl->mpv, "tdvd", ctrl, tdvd_stream_open);
@@ -345,6 +356,7 @@ void mpv_controller_poll_events(mpv_controller_t *ctrl) {
             if (aid > 0) {
                 send_aid_property_internal(ctrl->mpv, aid);
             }
+            send_sid_property_internal(ctrl->mpv, atomic_load(&ctrl->pending_sid));
             /* Dispatches any seek the VM requested while the file was loading */
             player_adapter_notify_file_loaded(a, 0);
         } else if (event->event_id == MPV_EVENT_PLAYBACK_RESTART) {
@@ -381,6 +393,9 @@ void mpv_controller_poll_events(mpv_controller_t *ctrl) {
                 }
             } else if (strcmp(prop->name, "mute") == 0 && prop->format == MPV_FORMAT_FLAG) {
                 atomic_store(&ctrl->muted, *(int *)prop->data != 0);
+            } else if (strcmp(prop->name, "track-list/count") == 0) {
+                /* A closed caption track has appeared (or the file changed) */
+                send_sid_property_internal(ctrl->mpv, atomic_load(&ctrl->pending_sid));
             }
         }
     }
