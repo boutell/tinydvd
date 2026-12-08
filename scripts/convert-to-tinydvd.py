@@ -28,6 +28,7 @@ from fractions import Fraction
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 import tinydvd_archive  # noqa: E402
+import tinydvd_captions  # noqa: E402
 import tinydvd_metadata  # noqa: E402
 import tinydvd_mp4  # noqa: E402
 
@@ -468,14 +469,29 @@ def work_path(output_dir, video_name):
     return os.path.join(output_dir, f".work_{os.path.splitext(video_name)[0]}.mkv")
 
 
+def captions_path(work_mkv):
+    """Where an encode leaves the source's closed captions for finish_video (see tinydvd_captions)."""
+    return os.path.splitext(work_mkv)[0] + ".captions.json"
+
+
 def finish_video(work_mkv, output_dir, video_name):
-    """Split an encoded MKV into the package's MP4 video and audio files, then delete it."""
+    """
+    Split an encoded MKV into the package's MP4 video and audio files, put
+    the source's closed captions back into the video, then delete the MKV.
+    """
+    cc_file = captions_path(work_mkv)
     try:
         names = tinydvd_mp4.split_video(work_mkv, output_dir, video_name)
         print(f"[mp4] Wrote {', '.join(names)}")
+        if os.path.exists(cc_file):
+            frames = tinydvd_captions.add_captions(os.path.join(output_dir, video_name),
+                                                   tinydvd_captions.load(cc_file))
+            if frames:
+                print(f"[cc] {video_name}: closed captions on {frames} frames")
     finally:
-        if os.path.exists(work_mkv):
-            os.remove(work_mkv)
+        for path in (work_mkv, cc_file):
+            if os.path.exists(path):
+                os.remove(path)
 
 
 def needs_segmented_transcode(vob_paths, segments, is_menu):
@@ -730,6 +746,8 @@ def _transcode_segmented_vob(segments, output_mkv, crf=18, preset="slow", sar=No
     unit_label = label or os.path.splitext(os.path.basename(output_mkv))[0].lstrip(".")
     total_dur = sum(max(0.1, float(s["duration_sec"])) for s in segments)
     done_dur = 0.0
+    captions = []
+    fps_value = float(Fraction(rate))
     t0 = time.monotonic()
 
     try:
@@ -788,6 +806,7 @@ def _transcode_segmented_vob(segments, output_mkv, crf=18, preset="slow", sar=No
                         "-vf", vf,
                         *audio_args,
                         "-c:v", "libx264", "-crf", str(crf), "-preset", preset,
+                        "-a53cc", "0",
                         *tune_args,
                         "-x264-params", keyint_params,
                         "-c:a", "pcm_f32le", "-ac", "2", "-ar", "48000",
@@ -807,6 +826,10 @@ def _transcode_segmented_vob(segments, output_mkv, crf=18, preset="slow", sar=No
                     )
                     if rc != 0:
                         raise RuntimeError(f"FFmpeg segment transcode failed for segment {idx} (VOB_ID {seg['vob_id']})")
+                    # The segment's frames start at done_dur in the joined video, and
+                    # anything past its end was trimmed off
+                    captions += [(done_dur + t, data) for t, data in tinydvd_captions.read_captions(seg_vob)
+                                 if -0.5 / fps_value < t < dur]
                 finally:
                     if os.path.exists(seg_vob):
                         os.remove(seg_vob)
@@ -848,6 +871,8 @@ def _transcode_segmented_vob(segments, output_mkv, crf=18, preset="slow", sar=No
             ])
             if res.returncode != 0:
                 raise RuntimeError("FFmpeg audio encode failed")
+            if captions:
+                tinydvd_captions.save(captions_path(output_mkv), captions)
             if progress is not None:
                 progress.finish_unit(group_bytes)
     finally:
@@ -866,6 +891,10 @@ def transcode_video(vob_paths, qpfile_path, output_mkv, keyframe_times=None, crf
     - Uses byte-level concat: protocol for multi-file title VOBs (VTS_xx_1..N.VOB)
       to preserve continuous MPEG-PS timestamps without the 26-hour -f concat bug.
     """
+    # Captions left by an earlier, interrupted run belong to that encode
+    with contextlib.suppress(FileNotFoundError):
+        os.remove(captions_path(output_mkv))
+
     if len(vob_paths) == 1:
         input_spec = os.path.abspath(vob_paths[0])
     else:
@@ -925,6 +954,7 @@ def transcode_video(vob_paths, qpfile_path, output_mkv, keyframe_times=None, crf
         "-map", "0:v:0",
         *audio_maps,
         "-c:v", "libx264",
+        "-a53cc", "0",
         "-crf", str(crf),
         "-preset", preset,
         "-tune", tune,
@@ -945,6 +975,12 @@ def transcode_video(vob_paths, qpfile_path, output_mkv, keyframe_times=None, crf
         print(f"[transcode] Encoding {unit_label} ({_format_duration(total_dur)})...")
     else:
         print(f"[transcode] Encoding {unit_label}...")
+
+    # Closed captions don't survive ffmpeg's deinterlacer intact, so the
+    # encode leaves them out and finish_video puts these back
+    captions = tinydvd_captions.read_captions(input_spec)
+    if captions:
+        tinydvd_captions.save(captions_path(output_mkv), captions)
 
     t0 = time.monotonic()
     tracker.report(unit_label, group_bytes, 0.0, total_dur, force=True)

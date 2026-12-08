@@ -12,7 +12,9 @@
 #                  tracks, one subtitle track, returns to the root menu at
 #                  the end. For checking audio/video sync, at 3.003 s (frame
 #                  90) the picture flashes white for 3 frames while track 1
-#                  beeps at 1 kHz and track 2 at 500 Hz; otherwise silent
+#                  beeps at 1 kHz and track 2 at 500 Hz; otherwise silent.
+#                  Closed captions (line 21): "TEST DISC CAPTION" from 4 s,
+#                  "SECOND CAPTION" from 10 s
 #
 # Needs ffmpeg and dvdauthor (which includes spumux):
 #   macOS: brew install ffmpeg dvdauthor
@@ -69,14 +71,22 @@ cat > menu.xml <<'EOF'
 EOF
 spumux -m dvd menu.xml < menu_bg.mpg > menu.mpg 2>/dev/null
 
-# --- Title 1: 20 s test pattern, two audio tracks, a subtitle track, and
-# a flash with beeps at the same moment
+# --- Title 1: 20 s test pattern, two audio tracks, a subtitle track,
+# closed captions, and a flash with beeps at the same moment. The video is
+# encoded on its own first, to add the captions to it the way DVDs carry them
 FLASH="between(t,3.003,3.103)"
 ff -f lavfi -i "testsrc=s=720x480:r=30000/1001:d=20,drawbox=c=white:t=fill:enable='${FLASH}'" \
+   -t 20 -target ntsc-dvd -b:v 1500k -aspect 4:3 -an -f mpeg2video title.m2v
+"$PYTHON" "${ROOT_DIR}/tests/captions_source.py" title.m2v video 4 "TEST DISC CAPTION" 10 "SECOND CAPTION"
+# Read back on its own, the video's first frame comes out one B-frame delay
+# late; move it back by that, so it starts with the audio as before
+DELAY="$(ffprobe -v error -f mpegvideo -show_entries frame=best_effort_timestamp_time \
+         -read_intervals %+#4 -of csv=p=0 title.m2v | head -1 | tr -d ,)"
+ff -fflags +genpts -itsoffset "-${DELAY}" -f mpegvideo -i title.m2v \
    -f lavfi -i "aevalsrc='if(${FLASH},0.5*sin(2*PI*1000*t),0)':s=48000:c=stereo:d=20" \
    -f lavfi -i "aevalsrc='if(${FLASH},0.5*sin(2*PI*500*t),0)':s=48000:c=stereo:d=20" \
    -map 0:v -map 1:a -map 2:a -t 20 \
-   -target ntsc-dvd -b:v 1500k -aspect 4:3 -ac 2 title_av.mpg
+   -target ntsc-dvd -c:v copy -ac 2 title_av.mpg
 # (Being under 5 MB, the converter encodes this title segment by segment, as
 # it does menus; the two audio tracks check that path keeps every stream)
 overlay_png sub1.png "x=200:y=400:w=320:h=40:c=white:t=fill"
@@ -113,7 +123,7 @@ cat > dvd.xml <<'EOF'
       </pgc>
     </menus>
     <titles>
-      <video format="ntsc" aspect="4:3"/>
+      <video format="ntsc" aspect="4:3" caption="field1"/>
       <audio lang="en"/>
       <audio lang="fr"/>
       <subpicture lang="en"/>
@@ -138,7 +148,7 @@ cat > converted/metadata.json <<'JSON'
   "director": "Ada Testmaker",
   "cast": "Pat Placeholder, Sam Sample",
   "genres": "Test Pattern",
-  "overview": "Color bars, a test pattern, two menu buttons and a subtitle track."
+  "overview": "Color bars, a test pattern, two menu buttons, a subtitle track and closed captions."
 }
 JSON
 rm -f "$OUT"

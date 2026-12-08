@@ -90,7 +90,7 @@ It should be intuitive, but here's the stuff that will speed you up:
 | **`,` / `.`** *(Comma / Period)* | Seek **-10s / +10s** along the clip timeline |
 | **`0` – `9`** | Jump directly to **0% – 90%** of the current clip's timeline |
 | **`[` / `]`** or **PageUp / PageDown** | Jump to **Previous / Next Chapter** |
-| **`C`** or **`S`** | Toggle / cycle **Closed Captions & Subtitles** (`Off` → `Track 1 [CC/SDH]` → `Track 2` → … → `Off`) |
+| **`C`** or **`S`** | Cycle **subtitles and closed captions**: `Off` → each subtitle track the disc offers → the line-21 `Closed Captions`, when the video has them → `Off` |
 | **`A`** | Cycle **Audio** tracks (`Track 1` → `Track 2` → …) |
 | **Space** *(in Clip / BOV title)* | Toggle playback pause (in a DVD menu, activates highlighted button) |
 | **M** | Return to DVD Root Menu |
@@ -383,6 +383,7 @@ Each DVD title set and menu domain is decomposed into two paired assets:
    - Uses byte-level `concat:` protocol on multi-file title VOBs (`VTS_xx_1..N.VOB`) to preserve continuous MPEG-PS timestamps across 1 GB VOB splits.
    - Keeps each video's frame size (720x480 NTSC or 720x576 PAL), frame rate (29.97 or 25, read from the disc's IFO files) and aspect ratio (4:3 or 16:9), so menu button and subtitle coordinates match the video 1:1.
    - Keeps film at its exact timing, including soft-telecined NTSC film's 3:2 cadence, and deinterlaces only the frames the disc marks as interlaced (one frame per field, 59.94 or 50 per second), so mixed film and video titles play like they do on a DVD player.
+   - Keeps the disc's line-21 closed captions (CEA-608), byte for byte, each on the frame it came with, inside the H.264 video, where mpv and other players find them ([`scripts/tinydvd_captions.py`](scripts/tinydvd_captions.py)). They're read from the source and put back after encoding, because ffmpeg's deinterlacer would otherwise garble them.
 
 3. **Custom DVD Virtual Machine & Smooth Playback Engine ([`src/dvd_vm_bridge.c`](src/dvd_vm_bridge.c)):**
    - Replaces `libdvdnav` and `libdvdread` with a dedicated DVD VM instruction evaluator (`Groups 0..6`, `GPRM[0..15]`, `SPRM[0..23]`, `RSM` resume slots), a compact `.mvob` indexer, and a clean-room, bounds-checked `.IFO`/`.BUP` & PCI/HLI parser ([`src/dvd_ifo.c`](src/dvd_ifo.c)).

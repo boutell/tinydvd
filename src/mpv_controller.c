@@ -249,6 +249,9 @@ mpv_controller_t *mpv_controller_init(void *(*get_proc_address)(void *, const ch
         mpv_set_option_string(ctrl->mpv, "vo", "null");
     }
     mpv_set_option_string(ctrl->mpv, "hr-seek", "yes");
+    /* The DVD VM chooses subtitles. mpv would otherwise show a video's line
+     * 21 closed captions on its own, since it marks them as the default */
+    mpv_set_option_string(ctrl->mpv, "sid", "no");
     mpv_set_option_string(ctrl->mpv, "keep-open", "yes");
     mpv_set_option_string(ctrl->mpv, "audio-pitch-correction", "no");
     mpv_set_option_string(ctrl->mpv, "terminal", "no");

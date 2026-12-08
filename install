@@ -639,6 +639,7 @@ rm -f "${LIB_DIR}/web_assets.h"
 RUNTIME_SCRIPTS=(
     tinydvd_app.py
     tinydvd_archive.py
+    tinydvd_captions.py
     tinydvd_core.py
     tinydvd_desktop_ui.py
     tinydvd_library.py

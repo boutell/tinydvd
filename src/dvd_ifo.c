@@ -408,6 +408,8 @@ dvd_ifo_t *dvd_ifo_parse(const uint8_t *data, size_t size, int vts_nr) {
         uint16_t vts_vattr = be16(data + 0x200);
         ifo->vtsi_mat->vtsm_video_attr.video_format = (uint8_t)((vtsm_vattr >> 12) & 0x03);
         ifo->vtsi_mat->vts_video_attr.video_format = (uint8_t)((vts_vattr >> 12) & 0x03);
+        ifo->vtsi_mat->vtsm_video_attr.line21_cc = (uint8_t)(((vtsm_vattr >> 7) & 1) | ((vtsm_vattr >> 5) & 2));
+        ifo->vtsi_mat->vts_video_attr.line21_cc = (uint8_t)(((vts_vattr >> 7) & 1) | ((vts_vattr >> 5) & 2));
 
         uint16_t nr_aud = be16(data + 0x202);
         if (nr_aud > 8U) nr_aud = 8U;

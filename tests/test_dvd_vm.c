@@ -374,7 +374,10 @@ static void test_bov_synthetic(void) {
     put_be32(vts + 0xC8, 1);
     put_be32(vts + 0xCC, 2);
     put_be32(vts + 0xD0, 3);
-    put_be16(vts + 0x254, 1); /* 1 subtitle stream */
+    /* 32 subtitle streams declared but only stream 0 available in the PGC, as
+     * some discs do: only stream 0 may be offered */
+    put_be16(vts + 0x254, 32);
+    vts[0x201] = 0x80; /* the titles' video carries line 21 captions (field 1) */
     put_be16(vts + 0x256 + 2, 0x656E);
     put_be16(vts + 2048, 1);
     put_be32(vts + 2048 + 4, 15);
@@ -481,6 +484,18 @@ static void test_bov_synthetic(void) {
     EXPECT(snapshot().paused == 0 && snapshot().pgc_nr == 1,
            "synthetic BOV: toggle_pause_only state unexpected (paused=%d pgc=%d)",
            snapshot().paused, snapshot().pgc_nr);
+
+    /* Subtitle cycling offers only the PGC's available stream, not all 32
+     * declared, then the line 21 captions the IFO says the video has:
+     * Off -> Track 1 -> Closed Captions -> Off */
+    static const char *const cycle[] = { "Track 1", "Closed Captions (line 21)", "Off" };
+    for (int i = 0; i < 3; i++) {
+        int osds = snapshot().osds;
+        dvd_vm_bridge_cycle_subtitles(vm);
+        EXPECT(wait_until(osd_since, &osds), "synthetic BOV: cycle subtitles showed no message");
+        EXPECT(strstr(snapshot().osd, cycle[i]) != NULL,
+               "synthetic BOV: subtitle press %d showed \"%s\", expected %s", i + 1, snapshot().osd, cycle[i]);
+    }
 
     /* Press UP on B1 (where U=0 unset and L=3 trap): must NOT cross-wire to Left trap! */
     dvd_vm_bridge_up_button(vm);
@@ -603,11 +618,17 @@ int main(int argc, char **argv) {
     expect_position(19.5, seeks, "seek past the end of the title");
     printf("Seeking: OK\n");
 
-    /* Subtitles: the disc has one track, and cycling reports it */
-    int osds = snapshot().osds;
-    dvd_vm_bridge_cycle_subtitles(vm);
-    EXPECT(wait_until(osd_since, &osds), "cycle subtitles: no message shown");
-    printf("Subtitle cycling (\"%s\"): OK\n", snapshot().osd);
+    /* Subtitles: the disc has one subtitle track and line 21 captions, and
+     * cycling offers each, then off */
+    static const char *const subs_cycle[] = { "Track 1", "Closed Captions (line 21)", "Off" };
+    for (int i = 0; i < 3; i++) {
+        int osds = snapshot().osds;
+        dvd_vm_bridge_cycle_subtitles(vm);
+        EXPECT(wait_until(osd_since, &osds), "cycle subtitles: no message shown");
+        EXPECT(strstr(snapshot().osd, subs_cycle[i]) != NULL,
+               "cycle subtitles: press %d showed \"%s\", expected %s", i + 1, snapshot().osd, subs_cycle[i]);
+    }
+    printf("Subtitle cycling (track 1, closed captions, off): OK\n");
 
     EXPECT(dvd_vm_bridge_is_running(vm), "VM stopped unexpectedly");
     dvd_vm_bridge_stop(vm);

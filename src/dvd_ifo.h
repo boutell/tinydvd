@@ -17,6 +17,7 @@ typedef struct {
 
 typedef struct {
     uint8_t video_format; /* 0 = NTSC (525/60), 1 = PAL (625/50) */
+    uint8_t line21_cc;    /* line 21 closed captions in the video: bit 0 field 1, bit 1 field 2 */
 } dvd_video_attr_t;
 
 typedef struct {

@@ -181,6 +181,40 @@ int main(int argc, char **argv) {
     EXPECT(prop_int("aid", -1) == 1, "after cycling again, expected aid 1, have %lld", (long long)prop_int("aid", -1));
     printf("Audio track changes reach mpv: OK\n");
 
+    /* Line 21 closed captions: the subtitle key's second press (after the
+     * DVD subtitle track) shows the captions carried in the video, and mpv
+     * shows the disc's caption from 4 s */
+    EXPECT(prop_int("sid", 0) <= 0 && !prop_str("current-tracks/sub/codec"),
+           "closed captions were on before they were asked for");
+    dvd_vm_bridge_cycle_subtitles(vm);
+    pump(0.3);
+    dvd_vm_bridge_cycle_subtitles(vm);
+    pump(0.3);
+    mpv_set_property_string(mpv, "speed", "1");  /* play through 4 s, not frame by frame */
+    dvd_vm_bridge_seek_absolute(vm, 3.0);
+    pump(2.5);
+    char *codec = prop_str("current-tracks/sub/codec");
+    char *text = prop_str("sub-text");
+    EXPECT(codec && strcmp(codec, "eia_608") == 0, "closed captions: expected the eia_608 track, have %s",
+           codec ? codec : "(none)");
+    EXPECT(text && strstr(text, "TEST DISC CAPTION"), "closed captions: at %.1f s, mpv shows \"%s\"",
+           prop_double("time-pos", -1), text ? text : "(none)");
+    mpv_free(codec);
+    mpv_free(text);
+    /* They stay on, intact, through a trip to the menu and back: chapter 2
+     * (7 s) plays into the second caption at 10 s */
+    dvd_vm_bridge_menu(vm);
+    pump(1.5);
+    dvd_vm_bridge_right_button(vm);
+    pump(0.3);
+    dvd_vm_bridge_activate_button(vm);
+    pump(4.0);
+    text = prop_str("sub-text");
+    EXPECT(text && strstr(text, "SECOND CAPTION"), "closed captions after the menu: at %.1f s, mpv shows \"%s\"",
+           prop_double("time-pos", -1), text ? text : "(none)");
+    mpv_free(text);
+    printf("Closed captions show in mpv, and stay on through the menu: OK\n");
+
     mpv_free(title_path);
     dvd_vm_bridge_stop(vm);
     dvd_vm_bridge_destroy(vm);

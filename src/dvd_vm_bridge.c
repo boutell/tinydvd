@@ -82,6 +82,10 @@ struct dvd_vm_bridge {
     uint16_t gprm[16];
     uint16_t sprm[24];
 
+    /* Line 21 closed captions shown (they're in the video, not a DVD
+     * subpicture stream, so no SPRM says so) */
+    bool     line21_on;
+
     /* Resume state for CallSS / RSM */
     bool     rsm_valid;
     int      rsm_vts;
@@ -1417,32 +1421,62 @@ static const char *iso639_name(uint16_t lang_code, char *code_out) {
     return "Track";
 }
 
+/* The subtitle streams a viewer can choose: those the current PGC marks
+ * available. Discs often declare more streams than they have (some always
+ * declare 32) and rely on this table, as DVD players do. */
+static int available_subp_streams(const dvd_vm_bridge_t *b, int nr_subp, int out[32]) {
+    int n = 0;
+    for (int i = 0; i < nr_subp && i < 32; i++) {
+        if (!b->current_pgc || (b->current_pgc->subp_control[i] & 0x80000000U)) out[n++] = i;
+    }
+    return n;
+}
+
+/* Show or hide the video's line 21 closed captions (the player's caption track) */
+static void set_line21(dvd_vm_bridge_t *b, bool on) {
+    if (b->line21_on == on) return;
+    b->line21_on = on;
+    if (b->player) {
+        player_adapter_set_subtitle_track(b->player, on ? 1 : 0);
+    }
+}
+
+/* Off -> each available subtitle stream -> the line 21 closed captions,
+ * when the video has them -> off */
 static void vm_cycle_subtitles(dvd_vm_bridge_t *b) {
     if (!b) return;
     dvd_ifo_t *vtsi = (b->vts_nr >= 1) ? get_vtsi(b, b->vts_nr) : NULL;
     int nr_subp = (vtsi && vtsi->vtsi_mat) ? vtsi->vtsi_mat->nr_of_vts_subp_streams : 0;
-
-    if (nr_subp <= 0) {
-        /* Fallback for embedded EIA-608 closed captions when no DVD SPU streams exist */
-        bool on = (b->sprm[2] & 0x0040) == 0;
-        b->sprm[2] = on ? 0x0040 : 0x0000;
-        if (b->player) {
-            player_adapter_set_subtitle_track(b->player, on ? 1 : 0);
-        }
-        vm_osd_message(b, on ? "Closed Captions / Subtitles: On" : "Closed Captions / Subtitles: Off");
-        return;
+    int avail[32];
+    int nr_avail = available_subp_streams(b, nr_subp, avail);
+    /* The IFO says whether the video carries line 21 captions. With no
+     * subtitle streams at all, offer them anyway, as before: some discs
+     * have captions without saying so */
+    bool has_line21 = nr_avail == 0;
+    if (vtsi && vtsi->vtsi_mat) {
+        const dvd_video_attr_t *va = (b->domain == DVD_DOMAIN_VTSM) ? &vtsi->vtsi_mat->vtsm_video_attr
+                                                                     : &vtsi->vtsi_mat->vts_video_attr;
+        if (va->line21_cc) has_line21 = true;
     }
 
-    if ((b->sprm[2] & 0x0040) == 0) {
-        b->sprm[2] = 0x0040; /* Turn on track 0 */
+    int next = -1;  /* subtitle stream to show, -1 for none */
+    bool line21 = false;
+    if (b->line21_on) {
+        /* Captions -> off */
+    } else if ((b->sprm[2] & 0x0040) == 0) {
+        if (nr_avail > 0) next = avail[0];
+        else line21 = has_line21;
     } else {
-        int next_track = (b->sprm[2] & 0x1F) + 1;
-        if (next_track < nr_subp) {
-            b->sprm[2] = (uint16_t)(0x0040 | next_track);
-        } else {
-            b->sprm[2] = 0x0000; /* Turn off */
+        int cur = b->sprm[2] & 0x1F;
+        for (int i = 0; i < nr_avail; i++) {
+            if (avail[i] > cur) { next = avail[i]; break; }
         }
+        if (next < 0) line21 = has_line21;
     }
+    /* Leaving a stream's number in SPRM 2 with its display flag clear keeps
+     * the disc's forced subpictures on that stream */
+    b->sprm[2] = (next >= 0) ? (uint16_t)(0x0040 | next) : (uint16_t)(b->sprm[2] & 0x1F);
+    set_line21(b, line21);
 
     if (b->spu && b->domain == DVD_DOMAIN_VTSTT) {
         spu_compositor_clear(b->spu);
@@ -1452,27 +1486,27 @@ static void vm_cycle_subtitles(dvd_vm_bridge_t *b) {
         apply_pgc_clut_and_streams(b, b->current_pgc);
     }
 
-    if ((b->sprm[2] & 0x0040) == 0) {
-        vm_osd_message(b, "Closed Captions / Subtitles: Off");
-        fprintf(stderr, "[dvd_vm] Closed Captions / Subtitles: Off\n");
+    char osd[128];
+    if (line21) {
+        snprintf(osd, sizeof(osd), "Closed Captions / Subtitles: Closed Captions (line 21)");
+    } else if (next < 0) {
+        snprintf(osd, sizeof(osd), "Closed Captions / Subtitles: Off");
     } else {
-        int t = b->sprm[2] & 0x1F;
-        dvd_subp_attr_t attr = vtsi->vtsi_mat->vts_subp_attr[t];
+        dvd_subp_attr_t attr = vtsi->vtsi_mat->vts_subp_attr[next];
         char code[4];
         const char *lang_name = iso639_name(attr.lang_code, code);
         const char *ext = "";
         if (attr.code_extension == 5 || attr.code_extension == 6 || attr.code_extension == 7 ||
-            (t == 0 && strcmp(code, "en") == 0)) {
+            (next == 0 && strcmp(code, "en") == 0)) {
             ext = " [CC / SDH]";
         } else if (attr.code_extension == 9) {
             ext = " [Forced]";
         }
-        char osd[128];
         snprintf(osd, sizeof(osd), "Closed Captions / Subtitles: Track %d - %s (%s)%s",
-                 t + 1, lang_name, code, ext);
-        vm_osd_message(b, osd);
-        fprintf(stderr, "[dvd_vm] %s\n", osd);
+                 next + 1, lang_name, code, ext);
     }
+    vm_osd_message(b, osd);
+    fprintf(stderr, "[dvd_vm] %s\n", osd);
 }
 
 static void vm_cycle_audio(dvd_vm_bridge_t *b) {
