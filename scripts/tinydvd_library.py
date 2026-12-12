@@ -380,9 +380,9 @@ def optical_device_for(
 
     A commercial DVD's video files are usually CSS-encrypted, and the drive
     refuses to read those sectors (Input/output error) until something
-    authenticates with it. Reading the mounted files can't do that; ripping
-    from the drive with dvdbackup (libdvdcss) can, so imports rip mounted
-    discs from their drive.
+    authenticates with it. Reading the mounted files can't do that; dvdbackup,
+    reading the drive through libdvdread, can when the system supports it, so
+    imports rip mounted discs from their drive.
     """
     plat = platform or sys.platform
     if plat == "darwin":
@@ -1438,10 +1438,9 @@ class TinyDVDLibrary:
                 dvdbackup_bin = shutil.which("dvdbackup")
                 if not dvdbackup_bin:
                     raise RuntimeError(
-                        f"Importing a disc from a drive ({src}) needs dvdbackup, and libdvdcss for "
-                        "encrypted (most commercial) DVDs. Reinstall with './install --with-libdvdcss' "
-                        "to add them. Previously ripped VIDEO_TS folders and unencrypted .iso images "
-                        "import without them."
+                        f"Importing a disc from a drive ({src}) needs dvdbackup, which isn't "
+                        "installed. Previously ripped VIDEO_TS folders and .iso images import "
+                        "without it."
                     )
                 # Rip next to the library, not into the system temp folder,
                 # which can be small (on many Linux systems it's in RAM)

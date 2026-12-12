@@ -194,24 +194,8 @@ sudo dnf install -y \
 sudo pacman -S --needed cmake base-devel pkgconf dvdbackup mpv sdl2 cairo pango zlib ffmpeg python
 ```
 
-#### Optional: encrypted-DVD ripping (`dvdbackup` + `libdvdcss`)
-`./scripts/install-deps.sh` (and `./install`) offers to install these for you. To do it by hand, where permitted by local law:
-
-- **macOS:** `brew install dvdbackup` (Homebrew's `libdvdread`, which it depends on, brings `libdvdcss`).
-- **Debian / Ubuntu** *(needs `contrib` on Debian or `multiverse` on Ubuntu enabled)*: `libdvd-pkg` downloads and builds `libdvdcss` for you:
-  ```bash
-  sudo apt-get install -y dvdbackup libdvd-pkg && sudo dpkg-reconfigure libdvd-pkg
-  ```
-- **Fedora / RHEL** *(needs [RPM Fusion Free](https://rpmfusion.org/Configuration) enabled)*:
-  ```bash
-  sudo dnf install -y rpmfusion-free-release-tainted && sudo dnf install -y dvdbackup libdvdcss
-  ```
-- **Arch Linux**:
-  ```bash
-  sudo pacman -S --needed dvdbackup libdvdcss
-  ```
-
-None of this is needed to build TinyDVD, play `.tdvd` files, or import ripped `VIDEO_TS` folders, unencrypted `.iso` images (mounted automatically with `hdiutil` on macOS; mounted first or extracted with `7z` on Linux) or unencrypted discs.
+#### Optional: ripping from a drive (`dvdbackup`)
+Importing a disc straight from an optical drive uses `dvdbackup`. The Linux commands above include it; on macOS, `brew install dvdbackup`. It isn't needed to build TinyDVD, play `.tdvd` files, or import ripped `VIDEO_TS` folders or `.iso` images (mounted automatically with `hdiutil` on macOS; mounted first or extracted with `7z` on Linux).
 </details>
 
 This builds the player at `./build/tinydvd`, which runs straight from the source tree.
@@ -220,7 +204,7 @@ This builds the player at `./build/tinydvd`, which runs straight from the source
 
 #### Step 1: Rip a DVD (If Starting from a Physical Disc)
 
-If you are starting from a commercial encrypted DVD in an optical drive, use `dvdbackup` to rip a decrypted copy to disk first (if you already have a decrypted DVD folder or `.iso`, skip to Step 2). This needs `dvdbackup` and `libdvdcss`; if you didn't install them with TinyDVD, run `./install --with-libdvdcss`:
+If you are starting from a disc in an optical drive, use `dvdbackup` to rip it to disk first (if you already have a ripped DVD folder or `.iso`, skip to Step 2):
 
 ```bash
 # macOS (find your DVD drive with `diskutil list`, e.g., /dev/rdisk4):
@@ -244,7 +228,7 @@ Run [`scripts/convert-to-tinydvd`](scripts/convert-to-tinydvd.py) on your ripped
 # Also look the movie up on TMDb or OMDb, with your own API keys:
 ./scripts/convert-to-tinydvd ./rips/MY_MOVIE ~/Videos/MY_MOVIE.tdvd --tmdb-key "your_tmdb_key" --omdb-key "your_omdb_key"
 
-# Or from an unencrypted ISO image:
+# Or from an ISO image:
 ./scripts/convert-to-tinydvd /path/to/movie.iso ~/Videos/MY_MOVIE.tdvd
 
 # Or package an already-converted tinydvd directory into a single .tdvd file without re-encoding:
@@ -437,12 +421,6 @@ tinydvds/MY_MOVIE/
 └── metadata.json                 # Movie details (title, year, director, cast, genres, overview)
 ```
 
-### How `dvdbackup` Uses `libdvdcss`
-
-- **macOS (Homebrew):** Optional `dvdbackup` links via Homebrew's `libdvdread` to `libdvdcss.2.dylib` automatically with no extra environment variables.
-- **Linux (Debian / Ubuntu):** `dvdbackup` uses the system `libdvdread`, which works without `libdvdcss` on unencrypted discs and loads optional `libdvdcss.so.2` via `dlopen("libdvdcss.so.2")` when `libdvd-pkg` / `libdvdcss` is installed.
-- **Debugging CSS Decryption:** Run `DVDCSS_VERBOSE=2 dvdbackup -M -i /dev/rdisk4 -o ./rips` to inspect CSS drive authentication and title key descrambling logs.
-
 ### Running Tests
 
 ```bash
@@ -470,5 +448,5 @@ The web player bundles **hls.js** (**Apache-2.0**) in `web/vendor/`, with its li
 
 When compiled against a typical distribution or Homebrew GPL-enabled build of `libmpv`, **any distributed compiled binary packages are combined works subject to the GPL** (requiring corresponding source availability and GPL license notices if you redistribute binaries). If built against an LGPL-only `libmpv` (e.g., `-Dgpl=false`), no GPL-licensed library is linked into `libtinydvd_core`.
 
-External tools invoked only as separate CLI subprocesses (`ffmpeg`, optional `dvdbackup`, and optional `zenity`/`kdialog`) as well as user-installed optional `libdvdcss` (GPL-2.0-or-later) and `libdvdread` used by `dvdbackup` are governed by their respective licenses and are not bundled with TinyDVD.
+External tools invoked only as separate CLI subprocesses (`ffmpeg`, optional `dvdbackup` and the `libdvdread` it uses, and optional `zenity`/`kdialog`) are governed by their respective licenses and are not bundled with TinyDVD.
 

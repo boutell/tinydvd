@@ -38,7 +38,7 @@ def read_volume_info(path: str) -> VolumeInfo:
     """
     The volume label and mastering date of a disc in a drive (e.g. /dev/sr0)
     or a disc image (.iso), from its ISO 9660 primary volume descriptor, which
-    DVD-Videos carry alongside UDF. Never encrypted, so no libdvdcss needed.
+    DVD-Videos carry alongside UDF. Never encrypted.
     """
     try:
         with open(path, "rb") as f:

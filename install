@@ -10,10 +10,6 @@
 #   ./install --prefix <dir>       Build and install to a custom prefix
 #   ./install --python <path>      Use a specific compatible Python (>= 3.8)
 #   ./install --no-deps            Do not auto-run scripts/install-deps.sh
-#   ./install --with-libdvdcss     Also install encrypted-DVD ripping support
-#                                  (dvdbackup + libdvdcss) without asking
-#   ./install --without-libdvdcss  Don't offer it (by default you're asked once
-#                                  if it isn't installed yet)
 #   ./install --app-dir <dir>      macOS: put TinyDVD.app here (default: /Applications,
 #                                  or ~/Applications if the prefix is in your home folder)
 #   ./install --uninstall          Remove everything this script installed
@@ -24,7 +20,6 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PREFIX="/usr/local"
 CUSTOM_PYTHON="${TINYDVD_PYTHON:-}"
 INSTALL_DEPS=1
-DVDCSS_FLAG=""
 UNINSTALL=0
 MAC_APP_DIR="${TINYDVD_MAC_APP_DIR:-}"
 APP_DIR_GIVEN="${TINYDVD_MAC_APP_DIR:-}"
@@ -39,10 +34,6 @@ while [[ $# -gt 0 ]]; do
             ;;
         --no-deps)
             INSTALL_DEPS=0
-            shift
-            ;;
-        --with-libdvdcss|--without-libdvdcss)
-            DVDCSS_FLAG="$1"
             shift
             ;;
         --prefix)
@@ -319,7 +310,6 @@ if [[ "$UNINSTALL" -eq 0 ]]; then
         if [[ -n "$CUSTOM_PYTHON" && -z "$BASE_PYTHON" ]]; then
             BASE_PYTHON="$(find_compatible_python)"
         fi
-        DISC_SUPPORT_OFFERED=0
         collect_missing_build_deps
         if [[ -z "$BASE_PYTHON" ]]; then
             BASE_PYTHON="$(find_compatible_python 2>/dev/null || true)"
@@ -336,21 +326,13 @@ if [[ "$UNINSTALL" -eq 0 ]]; then
                 exit 1
             fi
             echo "=== Installing missing dependencies (${missing_desc}) ==="
-            # This also offers the optional encrypted-DVD support
-            "${ROOT_DIR}/scripts/install-deps.sh" ${DVDCSS_FLAG:+"$DVDCSS_FLAG"}
-            DISC_SUPPORT_OFFERED=1
+            "${ROOT_DIR}/scripts/install-deps.sh"
 
             collect_missing_build_deps
             if [[ ${#MISSING_DEPS[@]} -gt 0 ]]; then
                 echo "Error: still missing build dependencies after running install-deps.sh: ${MISSING_DEPS[*]}" >&2
                 exit 1
             fi
-        fi
-
-        # Optional encrypted-DVD ripping support: offered once if it's missing
-        if [[ "$DISC_SUPPORT_OFFERED" -eq 0 && "$INSTALL_DEPS" -eq 1 ]]; then
-            "${ROOT_DIR}/scripts/install-deps.sh" --only-libdvdcss ${DVDCSS_FLAG:+"$DVDCSS_FLAG"} \
-                || echo "Note: encrypted-DVD support wasn't installed; continuing with everything else."
         fi
 
         if [[ -z "$BASE_PYTHON" ]]; then

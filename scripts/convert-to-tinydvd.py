@@ -1655,8 +1655,8 @@ if __name__ == "__main__":
         # Most often a mounted commercial DVD: its video is CSS-encrypted and
         # the drive won't hand over those sectors without authentication
         print(f"\nError: couldn't read {e.filename or 'the input'} (input/output error).", file=sys.stderr)
-        print("If this is a mounted DVD, it's probably encrypted: rip it from the drive first with\n"
-              "dvdbackup (needs libdvdcss; './install --with-libdvdcss' adds both), or import it\n"
-              "with TinyDVD, which does that for you. Otherwise the disc may be scratched or dirty.",
+        print("If this is a mounted DVD, its video may be encrypted: import it with TinyDVD,\n"
+              "which rips it from the drive with dvdbackup, or rip it with dvdbackup yourself.\n"
+              "Otherwise the disc may be scratched or dirty.",
               file=sys.stderr)
         sys.exit(1)

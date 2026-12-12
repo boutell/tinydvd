@@ -55,7 +55,11 @@ static bool resolve_exe_dir(char *out_dir, size_t out_sz) {
         src = resolved;
     }
 
-    snprintf(out_dir, out_sz, "%s", src);
+    /* A cut-off path would name the wrong folder; better to fall back */
+    int len = snprintf(out_dir, out_sz, "%s", src);
+    if (len < 0 || (size_t)len >= out_sz) {
+        return false;
+    }
     char *slash = strrchr(out_dir, '/');
     if (!slash) {
         return false;
