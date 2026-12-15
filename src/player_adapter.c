@@ -57,7 +57,8 @@ static bool is_stale(uint64_t seq, uint64_t newest) {
  * ========================================================================= */
 
 int player_adapter_load_file(player_adapter_t *a, const char *video_path, const char *subfile_name,
-                             const char *const *audio_paths, int audio_count) {
+                             const char *const *audio_paths, int audio_count,
+                             const char *const *sub_paths, const char *const *sub_names, int sub_count) {
     if (!a) return -1;
     int rc = 0;
     pthread_mutex_lock(&a->lock);
@@ -72,7 +73,10 @@ int player_adapter_load_file(player_adapter_t *a, const char *video_path, const 
     a->failed = false;
     a->progress_nanos = now_nanos();
     if (OP(a, load_file)) {
-        rc = a->ops->load_file(a->ctx, video_path, subfile_name, audio_paths, audio_count, seq);
+        rc = a->ops->load_file(a->ctx, video_path, subfile_name,
+                               audio_paths, audio_count,
+                               sub_paths, sub_names, sub_count,
+                               seq);
     }
     pthread_mutex_unlock(&a->lock);
     return rc;

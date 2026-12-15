@@ -22,7 +22,7 @@ Each DVD becomes a `tdvd` file. The TinyDVD application provides both native and
 ./install
 ```
 
-The script will ask for `sudo` permission to install missing dependencies and put the binary in place. If you're concerned, see below for manual installation instructions or review the script. To install without `sudo`, use `./install --prefix ~/.local`. To remove TinyDVD (but not your movies), use `./install --uninstall`.
+The script will ask for `sudo` permission to install missing dependencies and put the binary in place. If you're concerned, see below for manual installation instructions or review the script. To install without `sudo`, use `./install --prefix ~/.local`. To also pre-install optional automatic subtitling (`faster-whisper` + ~1.5 GB `medium` model, requires Python >= 3.9), pass `./install --with-subtitles` (or answer `y` when prompted; TinyDVD works normally without it with `--without-subtitles`). To remove TinyDVD (but not your movies), use `./install --uninstall`.
 
 ## Quick usage guide
 
@@ -90,7 +90,7 @@ It should be intuitive, but here's the stuff that will speed you up:
 | **`,` / `.`** *(Comma / Period)* | Seek **-10s / +10s** along the clip timeline |
 | **`0` – `9`** | Jump directly to **0% – 90%** of the current clip's timeline |
 | **`[` / `]`** or **PageUp / PageDown** | Jump to **Previous / Next Chapter** |
-| **`C`** or **`S`** | Cycle **subtitles and closed captions**: `Off` → each subtitle track the disc offers → the line-21 `Closed Captions`, when the video has them → `Off` |
+| **`C`** or **`S`** | Cycle **subtitles and closed captions**: `Off` → each subtitle track the disc offers → the line-21 `Closed Captions`, when the video has them → any generated automatic subtitle tracks (`Auto — …`) → `Off` |
 | **`A`** | Cycle **Audio** tracks (`Track 1` → `Track 2` → …) |
 | **Space** *(in Clip / BOV title)* | Toggle playback pause (in a DVD menu, activates highlighted button) |
 | **M** | Return to DVD Root Menu |
@@ -252,7 +252,15 @@ Run [`scripts/convert-to-tinydvd`](scripts/convert-to-tinydvd.py) on your ripped
 
 # Custom H.264 CRF quality and preset:
 ./scripts/convert-to-tinydvd ./rips/MY_MOVIE ~/Videos/MY_MOVIE.tdvd --crf 18 --preset slow
+
+# Generate automatic WebVTT subtitles during conversion (requires --with-subtitles):
+./scripts/convert-to-tinydvd ./rips/MY_MOVIE ~/Videos/MY_MOVIE.tdvd --auto-subtitles source --whisper-model medium
+
+# Add or regenerate automatic subtitles on an existing TinyDVD afterwards:
+tinydvd-subtitles ~/Videos/MY_MOVIE.tdvd --mode english --model medium
 ```
+
+Both the desktop library (`Subs` button on each movie card, plus checkboxes in the Import dialog) and the web UI (`Subtitles` button and Import dialog, when `--allow-web-import` is enabled) let you generate automatic subtitles in either the source language or English (`source` / `english`), choose a Whisper model (`small`, `medium`, `large-v2`, `large-v3`), remember your last-used choices, and replace previously generated automatic tracks cleanly via `metadata.json` without modifying existing DVD subpicture or line-21 closed caption tracks.
 
 #### Step 3: Play with `tinydvd`
 

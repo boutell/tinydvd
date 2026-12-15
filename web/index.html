@@ -235,6 +235,12 @@
       background: #000;
       object-fit: fill;
     }
+    video#video::cue {
+      background: rgba(10, 12, 16, 0.82);
+      color: #ffffff;
+      font-size: 1.05em;
+      text-shadow: 0 1px 3px rgba(0, 0, 0, 0.9);
+    }
     canvas#overlay-canvas {
       position: absolute;
       top: 0; left: 0;
@@ -712,6 +718,75 @@
       font-weight: 600;
       cursor: pointer;
     }
+    .import-sub-opts {
+      display: none;
+      grid-template-columns: 1fr 1fr;
+      gap: 10px;
+      margin: -6px 0 14px 24px;
+    }
+    .import-sub-opts.visible { display: grid; }
+    .import-select {
+      width: 100%;
+      padding: 8px 10px;
+      background: #0b0c10;
+      border: 1px solid rgba(255,255,255,0.18);
+      border-radius: 8px;
+      color: var(--text-bright);
+      font-size: 0.86rem;
+      outline: none;
+    }
+    .import-select:focus { border-color: var(--accent); }
+    .card-sub-btn {
+      background: rgba(255,255,255,0.08);
+      border: 1px solid rgba(255,255,255,0.16);
+      color: var(--text-bright);
+      padding: 3px 9px;
+      border-radius: 5px;
+      font-size: 0.74rem;
+      font-weight: 600;
+      cursor: pointer;
+      transition: background 0.15s, border-color 0.15s;
+    }
+    .card-sub-btn:hover {
+      background: rgba(102, 252, 241, 0.18);
+      border-color: var(--accent);
+    }
+    .card-sub-badge {
+      font-size: 0.72rem;
+      color: var(--accent);
+      background: rgba(102, 252, 241, 0.12);
+      border: 1px solid rgba(102, 252, 241, 0.35);
+      border-radius: 4px;
+      padding: 1px 6px;
+    }
+    .sub-track-list {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      margin-bottom: 14px;
+      max-height: 180px;
+      overflow-y: auto;
+    }
+    .sub-track-item {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 10px;
+      padding: 9px 12px;
+      border-radius: 8px;
+      background: #0b0c10;
+      border: 1px solid rgba(255,255,255,0.12);
+    }
+    .sub-track-meta {
+      font-size: 0.78rem;
+      color: #8892b0;
+      margin-top: 2px;
+    }
+    .sub-empty-note {
+      font-size: 0.85rem;
+      color: #8892b0;
+      padding: 8px 0 12px;
+    }
   </style>
 </head>
 <body>
@@ -853,6 +928,29 @@
           <input id="import-enrich" type="checkbox" checked>
           <span>Fetch movie metadata (director, cast, year, genres)</span>
         </label>
+        <label class="import-checkbox-row" style="margin-bottom:10px;">
+          <input id="import-auto-subs" type="checkbox">
+          <span>Generate automatic subtitles (faster-whisper)</span>
+        </label>
+        <div id="import-auto-subs-hint" class="import-hint" style="display:none; margin:-4px 0 12px 24px;"></div>
+        <div id="import-auto-subs-opts" class="import-sub-opts">
+          <div>
+            <label class="import-label" for="import-sub-mode" style="font-size:0.78rem;">Subtitle Language</label>
+            <select id="import-sub-mode" class="import-select">
+              <option value="source">Source language (auto-detect)</option>
+              <option value="english">English (translate)</option>
+            </select>
+          </div>
+          <div>
+            <label class="import-label" for="import-sub-model" style="font-size:0.78rem;">Whisper Model</label>
+            <select id="import-sub-model" class="import-select">
+              <option value="small">small</option>
+              <option value="medium" selected>medium</option>
+              <option value="large-v2">large-v2</option>
+              <option value="large-v3">large-v3</option>
+            </select>
+          </div>
+        </div>
         <div id="import-exists" class="import-exists" style="display:none;">
           <div id="import-exists-text"></div>
           <div class="import-exists-actions">
@@ -879,6 +977,62 @@
         <button id="btn-done-import" class="hud-btn">Close</button>
         <button id="btn-start-import" class="import-btn-primary">Start Import</button>
         <button id="btn-play-imported" class="import-btn-primary" style="display:none;">Play Now &#9654;</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- AUTOMATIC SUBTITLES MODAL -->
+  <div id="subtitles-modal" class="shortcuts-modal">
+    <div class="import-box">
+      <div class="shortcuts-title">
+        <span id="sub-modal-title">Automatic Subtitles</span>
+        <button id="btn-close-subs" class="hud-btn" style="padding:4px 8px;">&times;</button>
+      </div>
+
+      <div id="sub-existing-section">
+        <div class="import-label">Existing Automatic Subtitles</div>
+        <div id="sub-track-list" class="sub-track-list"></div>
+      </div>
+
+      <div id="sub-unavail-note" class="import-error-msg" style="display:none; color:#ffe9a8; background:rgba(255,196,0,0.10); border-color:rgba(255,196,0,0.45);"></div>
+
+      <div id="sub-form">
+        <div class="import-sub-opts visible" style="margin:0 0 14px 0;">
+          <div>
+            <label class="import-label" for="sub-mode-select">Language Mode</label>
+            <select id="sub-mode-select" class="import-select">
+              <option value="source">Source language (auto-detect)</option>
+              <option value="english">English (translate)</option>
+            </select>
+          </div>
+          <div>
+            <label class="import-label" for="sub-model-select">Whisper Model</label>
+            <select id="sub-model-select" class="import-select">
+              <option value="small">small</option>
+              <option value="medium" selected>medium</option>
+              <option value="large-v2">large-v2</option>
+              <option value="large-v3">large-v3</option>
+            </select>
+          </div>
+        </div>
+      </div>
+
+      <div id="sub-progress-box" class="import-progress-box">
+        <div class="import-stage-row">
+          <span id="sub-stage-text">Generating subtitles...</span>
+          <span id="sub-elapsed" class="import-elapsed">00:00</span>
+        </div>
+        <div id="sub-bar-track" class="import-bar-track">
+          <div id="sub-bar-fill" class="import-bar-fill"></div>
+        </div>
+        <div id="sub-error-msg" class="import-error-msg"></div>
+        <pre id="sub-log" class="import-log"></pre>
+      </div>
+
+      <div class="import-actions">
+        <button id="btn-cancel-subs" class="import-btn-danger" style="display:none;">Cancel</button>
+        <button id="btn-done-subs" class="hud-btn">Close</button>
+        <button id="btn-start-subs" class="import-btn-primary">Generate Subtitles</button>
       </div>
     </div>
   </div>
@@ -1154,6 +1308,7 @@
     // heard. Safari plays HLS itself; elsewhere hls.js feeds the same <video>.
     let hls = null;
     let wantedAudioTrack = 1;  // the disc's audio stream, 1-based
+    let wantedSubtitleTrack = 0; // 0=off, -1=line21, 1..N=auto subtitle index
     // On iPhone and iPad every browser is Safari underneath, and its own HLS
     // player is the most dependable there (hls.js elsewhere)
     const isIOS = /iPhone|iPad|iPod/.test(navigator.userAgent) ||
@@ -1168,6 +1323,47 @@
       } else if (video.audioTracks && i >= 0 && i < video.audioTracks.length) {
         for (let t = 0; t < video.audioTracks.length; t++) video.audioTracks[t].enabled = (t === i);
       }
+    }
+    function applySubtitleTrack() {
+      const trackEls = Array.from(video.querySelectorAll('track.auto-sub'));
+      const autoTracks = new Set(trackEls.map(el => el.track).filter(Boolean));
+      const wantedEl = wantedSubtitleTrack > 0
+        ? trackEls.find(el => Number(el.dataset.subId) === wantedSubtitleTrack)
+        : null;
+      const wantedAutoTrack = wantedEl ? wantedEl.track : null;
+      let shownCaption = false;
+      const list = video.textTracks;
+      if (!list) return;
+      for (let i = 0; i < list.length; i++) {
+        const tt = list[i];
+        if (autoTracks.has(tt)) {
+          tt.mode = (tt === wantedAutoTrack) ? 'showing' : 'disabled';
+        } else if (wantedSubtitleTrack === -1 && !shownCaption &&
+                   (tt.kind === 'captions' || tt.kind === 'subtitles')) {
+          tt.mode = 'showing';
+          shownCaption = true;
+        } else {
+          tt.mode = 'disabled';
+        }
+      }
+    }
+    function syncVideoSubtitles(subList) {
+      video.querySelectorAll('track.auto-sub').forEach(el => el.remove());
+      for (const s of (subList || [])) {
+        if (!s || !s.url) continue;
+        const tr = document.createElement('track');
+        tr.className = 'auto-sub';
+        tr.kind = 'subtitles';
+        tr.src = s.url;
+        tr.srclang = s.lang || 'und';
+        tr.label = s.label || s.lang || 'Subtitles';
+        tr.dataset.subId = String(s.id || 0);
+        video.appendChild(tr);
+      }
+      applySubtitleTrack();
+    }
+    if (video.textTracks && video.textTracks.addEventListener) {
+      video.textTracks.addEventListener('addtrack', applySubtitleTrack);
     }
     function loadSource(msg) {
       if (hls) {
@@ -1251,6 +1447,7 @@
       }
     }
     video.addEventListener('loadedmetadata', () => {
+      applySubtitleTrack();
       if (pendingSeekPts !== null) {
         const target = pendingSeekPts;
         pendingSeekPts = null;
@@ -1385,6 +1582,8 @@
             currentVideoSrc = msg.src;
             bufferingReported = false;
             setSettled(false);
+            wantedSubtitleTrack = 0;
+            syncVideoSubtitles(msg.subtitles || []);
             loadSource(msg);
             pendingSeekPts = (msg.pts !== undefined && msg.pts > 0) ? msg.pts : null;
             if (!isPaused) {
@@ -1459,6 +1658,10 @@
             wantedAudioTrack = msg.track;
             applyAudioTrack();
           }
+          break;
+        case 'subtitle_track':
+          wantedSubtitleTrack = (typeof msg.track === 'number') ? msg.track : 0;
+          applySubtitleTrack();
           break;
         case 'state':
           if (msg.session_id) {
@@ -1675,11 +1878,42 @@
 
     // Web import is off unless the server was started with --allow-web-import
     let importEnabled = false;
+    let subtitlesAvailable = false;
+    let subtitleModels = ['small', 'medium', 'large-v2', 'large-v3'];
+    let subtitlePrefs = { mode: 'source', model: 'medium' };
 
     // Library Management
     let allCatalogItems = [];
     let lastCatalogSig = '';
     let searchHandlersBound = false;
+
+    function syncSubtitleSelectors() {
+      const modeVal = subtitlePrefs.mode || 'source';
+      const modelVal = subtitlePrefs.model || 'medium';
+      for (const sel of [document.getElementById('import-sub-model'), document.getElementById('sub-model-select')]) {
+        if (!sel) continue;
+        sel.innerHTML = subtitleModels.map(m => `<option value="${escapeHtml(m)}">${escapeHtml(m)}</option>`).join('');
+        sel.value = subtitleModels.includes(modelVal) ? modelVal : (subtitleModels[0] || 'medium');
+      }
+      const impMode = document.getElementById('import-sub-mode');
+      if (impMode) impMode.value = modeVal;
+      const subMode = document.getElementById('sub-mode-select');
+      if (subMode) subMode.value = modeVal;
+      const impCheck = document.getElementById('import-auto-subs');
+      const impHint = document.getElementById('import-auto-subs-hint');
+      const impOpts = document.getElementById('import-auto-subs-opts');
+      if (impCheck) {
+        impCheck.disabled = !subtitlesAvailable;
+        if (!subtitlesAvailable) impCheck.checked = false;
+        if (impHint) {
+          impHint.style.display = subtitlesAvailable ? 'none' : 'block';
+          impHint.textContent = subtitlesAvailable ? '' : 'Not installed. Re-run ./install --with-subtitles to enable.';
+        }
+        if (impOpts) {
+          impOpts.classList.toggle('visible', Boolean(subtitlesAvailable && impCheck.checked));
+        }
+      }
+    }
 
     function loadLibrary(isBackground) {
       api('/api/library')
@@ -1687,14 +1921,30 @@
         .then(data => {
           if (!data || !data.items) return;
           importEnabled = Boolean(data.import_enabled);
+          subtitlesAvailable = Boolean(data.subtitles_available);
+          if (Array.isArray(data.subtitle_models) && data.subtitle_models.length) {
+            subtitleModels = data.subtitle_models;
+          }
+          if (data.subtitle_prefs && typeof data.subtitle_prefs === 'object') {
+            subtitlePrefs = data.subtitle_prefs;
+          }
+          syncSubtitleSelectors();
           if (btnOpenImport) btnOpenImport.style.display = importEnabled ? '' : 'none';
-          if (importEnabled && !isBackground) pollImportStatus();
+          if (importEnabled && !isBackground) {
+            pollImportStatus();
+            pollSubtitleStatus();
+          }
           isLibraryMode = data.is_directory;
           if (isLibraryMode) {
             const sig = JSON.stringify(data.items);
             if (isBackground && sig === lastCatalogSig) return;
             lastCatalogSig = sig;
             renderCatalog(data.items, Boolean(isBackground));
+            if (typeof activeSubDiscId !== 'undefined' && activeSubDiscId &&
+                subtitlesModal && subtitlesModal.classList.contains('visible')) {
+              const curItem = allCatalogItems.find(x => x.id === activeSubDiscId);
+              if (curItem) renderSubtitleTracks(curItem);
+            }
             document.getElementById('btn-back-lib').style.display = 'inline-flex';
           } else if (!isBackground) {
             document.getElementById('btn-back-lib').style.display = 'none';
@@ -1776,6 +2026,12 @@
         const cardTitle = (item.year && !String(item.title || '').includes(`(${item.year})`))
           ? `${item.title} (${item.year})`
           : (item.title || '');
+        const autoSubs = Array.isArray(item.auto_subtitles) ? item.auto_subtitles : [];
+        const subCodes = autoSubs.map(s => String(s.language || '').toUpperCase()).filter(Boolean).join(', ');
+        const subBadgeHtml = subCodes ? `<span class="card-sub-badge" title="Automatic subtitles">CC: ${escapeHtml(subCodes)}</span>` : '';
+        const subBtnHtml = importEnabled
+          ? `<button type="button" class="card-sub-btn">${autoSubs.length ? 'Subtitles' : '+ Subtitles'}</button>`
+          : '';
 
         card.innerHTML = `
           <div class="movie-thumb-wrap">
@@ -1787,11 +2043,24 @@
             ${item.cast ? `<div class="movie-cast" title="Cast">${escapeHtml(item.cast)}</div>` : ''}
             ${genreHtml ? `<div class="movie-genres">${genreHtml}</div>` : ''}
             <div class="movie-meta">
-              <span>${escapeHtml(item.size_str || '')}</span>
-              <span style="color:var(--accent); font-weight:600;">Play &#9654;</span>
+              <span style="display:inline-flex; align-items:center; gap:6px;">
+                <span>${escapeHtml(item.size_str || '')}</span>
+                ${subBadgeHtml}
+              </span>
+              <span style="display:inline-flex; align-items:center; gap:8px;">
+                ${subBtnHtml}
+                <span style="color:var(--accent); font-weight:600;">Play &#9654;</span>
+              </span>
             </div>
           </div>
         `;
+        const subBtn = card.querySelector('.card-sub-btn');
+        if (subBtn) {
+          subBtn.onclick = (e) => {
+            e.stopPropagation();
+            openSubtitlesModal(item);
+          };
+        }
         card.onclick = () => playDisc(item);
         catalogGrid.appendChild(card);
       }
@@ -1828,6 +2097,17 @@
     const importSourceInput = document.getElementById('import-source');
     const importTitleInput = document.getElementById('import-title');
     const importEnrichCheck = document.getElementById('import-enrich');
+    const importAutoSubsCheck = document.getElementById('import-auto-subs');
+    const importAutoSubsOpts = document.getElementById('import-auto-subs-opts');
+    const importSubMode = document.getElementById('import-sub-mode');
+    const importSubModel = document.getElementById('import-sub-model');
+    if (importAutoSubsCheck) {
+      importAutoSubsCheck.onchange = () => {
+        if (importAutoSubsOpts) {
+          importAutoSubsOpts.classList.toggle('visible', Boolean(subtitlesAvailable && importAutoSubsCheck.checked));
+        }
+      };
+    }
     const importForm = document.getElementById('import-form');
     const importProgressBox = document.getElementById('import-progress-box');
     const importStageText = document.getElementById('import-stage-text');
@@ -2000,8 +2280,12 @@
       importErrorMsg.style.display = 'none';
 
       hideImportExists();
+      const autoSubPayload = (subtitlesAvailable && importAutoSubsCheck && importAutoSubsCheck.checked)
+        ? { auto_subtitles: importSubMode.value, whisper_model: importSubModel.value }
+        : {};
       api('/api/import/start', Object.assign(
-        { source: src, title: title, skip_enrichment: !importEnrichCheck.checked }, choice || {}))
+        { source: src, title: title, skip_enrichment: !importEnrichCheck.checked },
+        autoSubPayload, choice || {}))
         .then(r => r.json().then(d => ({ ok: r.ok, data: d })))
         .then(({ ok, data }) => {
           if (!ok && data && data.status === 'exists') {
@@ -2061,6 +2345,222 @@
     };
     importModal.addEventListener('click', (e) => {
       if (e.target === importModal) closeImportModal();
+    });
+
+    // Automatic Subtitles Modal (post-import generation & regeneration)
+    const subtitlesModal = document.getElementById('subtitles-modal');
+    const subModalTitle = document.getElementById('sub-modal-title');
+    const subTrackList = document.getElementById('sub-track-list');
+    const subUnavailNote = document.getElementById('sub-unavail-note');
+    const subForm = document.getElementById('sub-form');
+    const subModeSelect = document.getElementById('sub-mode-select');
+    const subModelSelect = document.getElementById('sub-model-select');
+    const subProgressBox = document.getElementById('sub-progress-box');
+    const subStageText = document.getElementById('sub-stage-text');
+    const subElapsed = document.getElementById('sub-elapsed');
+    const subBarTrack = document.getElementById('sub-bar-track');
+    const subBarFill = document.getElementById('sub-bar-fill');
+    const subErrorMsg = document.getElementById('sub-error-msg');
+    const subLog = document.getElementById('sub-log');
+    const btnStartSubs = document.getElementById('btn-start-subs');
+    const btnCancelSubs = document.getElementById('btn-cancel-subs');
+    const btnDoneSubs = document.getElementById('btn-done-subs');
+    let activeSubDiscId = '';
+    let subPollTimer = null;
+    let lastSubState = 'idle';
+
+    function updateStartSubsLabel() {
+      if (!btnStartSubs) return;
+      const item = allCatalogItems.find(x => x.id === activeSubDiscId);
+      const subs = (item && Array.isArray(item.auto_subtitles)) ? item.auto_subtitles : [];
+      if (subModeSelect && subModeSelect.value === 'english' && subs.some(s => s.id === 'auto_en')) {
+        btnStartSubs.textContent = 'Regenerate English Subtitles';
+      } else {
+        btnStartSubs.textContent = 'Generate Subtitles';
+      }
+    }
+
+    function renderSubtitleTracks(item) {
+      if (!subTrackList) return;
+      const subs = (item && Array.isArray(item.auto_subtitles)) ? item.auto_subtitles : [];
+      subTrackList.innerHTML = '';
+      if (subs.length === 0) {
+        subTrackList.innerHTML = '<div class="sub-empty-note">No automatic subtitles generated for this TinyDVD yet.</div>';
+        updateStartSubsLabel();
+        return;
+      }
+      for (const s of subs) {
+        const row = document.createElement('div');
+        row.className = 'sub-track-item';
+        const info = document.createElement('div');
+        const title = document.createElement('div');
+        title.style.fontWeight = '600';
+        title.style.fontSize = '0.9rem';
+        title.style.color = 'var(--text-bright)';
+        const langLabel = s.language_name || (s.language ? String(s.language).toUpperCase() : 'Unknown');
+        const fromSrc = (s.task === 'translate' && s.source_language_name && s.source_language !== s.language)
+          ? ` (translated from ${s.source_language_name})`
+          : '';
+        title.textContent = `${langLabel}${fromSrc}`;
+        const meta = document.createElement('div');
+        meta.className = 'sub-track-meta';
+        const parts = [];
+        if (s.model) parts.push(`Model: ${s.model}`);
+        if (s.generated_at) parts.push(s.generated_at.replace('T', ' ').replace('Z', ' UTC'));
+        meta.textContent = parts.join(' • ');
+        info.appendChild(title);
+        info.appendChild(meta);
+
+        const regenBtn = document.createElement('button');
+        regenBtn.className = 'hud-btn';
+        regenBtn.style.padding = '5px 10px';
+        regenBtn.style.fontSize = '0.78rem';
+        regenBtn.textContent = 'Regenerate';
+        regenBtn.disabled = !subtitlesAvailable;
+        regenBtn.onclick = () => {
+          const trackMode = s.mode || (s.task === 'translate' ? 'english' : 'source');
+          const trackModel = (subModelSelect && subModelSelect.value) || s.model || 'medium';
+          if (subModeSelect) subModeSelect.value = trackMode;
+          startSubtitles(item.id, trackMode, trackModel, s.id || '');
+        };
+        row.appendChild(info);
+        row.appendChild(regenBtn);
+        subTrackList.appendChild(row);
+      }
+      updateStartSubsLabel();
+    }
+
+    function renderSubtitleStatus(data) {
+      if (!data) return;
+      if (data.available !== undefined) {
+        subtitlesAvailable = Boolean(data.available);
+      }
+      if (!subtitlesAvailable) {
+        subUnavailNote.textContent = "Automatic subtitling isn't installed on this server. Re-run ./install --with-subtitles to enable it.";
+        subUnavailNote.style.display = 'block';
+        subForm.style.display = 'none';
+        btnStartSubs.style.display = 'none';
+      } else {
+        subUnavailNote.style.display = 'none';
+        const isActive = (data.state === 'running' || data.active);
+        subForm.style.display = isActive ? 'none' : 'block';
+        btnStartSubs.style.display = isActive ? 'none' : 'inline-block';
+        btnStartSubs.disabled = false;
+      }
+
+      const isActive = (data.state === 'running' || data.active);
+      const pct = (typeof data.progress_pct === 'number' && data.progress_pct >= 0)
+        ? Math.min(100, data.progress_pct) : -1;
+
+      if (data.state === 'idle' && !data.active) {
+        subProgressBox.classList.remove('visible');
+        subBarTrack.classList.remove('visible');
+        subErrorMsg.style.display = 'none';
+        btnCancelSubs.style.display = 'none';
+        btnDoneSubs.textContent = 'Close';
+      } else {
+        subProgressBox.classList.add('visible');
+        const labelPrefix = data.disc_title ? data.disc_title + ' — ' : '';
+        subStageText.textContent = labelPrefix + (data.stage_msg || data.state);
+        subStageText.style.color = (data.state === 'error') ? 'var(--danger)' : 'var(--accent)';
+        subElapsed.textContent = formatTime(data.elapsed_sec || 0);
+        if (data.state !== 'error' && pct >= 0) {
+          subBarTrack.classList.add('visible');
+          subBarFill.style.width = pct + '%';
+        } else {
+          subBarTrack.classList.remove('visible');
+        }
+        if (Array.isArray(data.logs)) {
+          const nearBottom = (subLog.scrollTop + subLog.clientHeight + 24 >= subLog.scrollHeight);
+          subLog.textContent = data.logs.join('\n');
+          if (nearBottom) subLog.scrollTop = subLog.scrollHeight;
+        }
+        if (data.state === 'error') {
+          subErrorMsg.textContent = data.error_msg || 'Subtitle generation failed.';
+          subErrorMsg.style.display = 'block';
+        } else {
+          subErrorMsg.style.display = 'none';
+        }
+        btnCancelSubs.style.display = isActive ? 'inline-block' : 'none';
+        btnDoneSubs.textContent = isActive ? 'Hide' : 'Close';
+      }
+
+      if (lastSubState !== 'done' && data.state === 'done') {
+        loadLibrary();
+      }
+      lastSubState = data.state;
+
+      if (isActive && !subPollTimer) {
+        subPollTimer = setInterval(pollSubtitleStatus, 1000);
+      } else if (!isActive && subPollTimer) {
+        clearInterval(subPollTimer);
+        subPollTimer = null;
+      }
+    }
+
+    function pollSubtitleStatus() {
+      if (!importEnabled) return;
+      api('/api/subtitles/status')
+        .then(r => r.json())
+        .then(renderSubtitleStatus)
+        .catch(err => console.error('Subtitle status error', err));
+    }
+
+    function openSubtitlesModal(item) {
+      if (!item) return;
+      activeSubDiscId = item.id;
+      subModalTitle.textContent = `Subtitles — ${item.title}`;
+      syncSubtitleSelectors();
+      renderSubtitleTracks(item);
+      subErrorMsg.style.display = 'none';
+      subtitlesModal.classList.add('visible');
+      pollSubtitleStatus();
+    }
+
+    function closeSubtitlesModal() {
+      subtitlesModal.classList.remove('visible');
+    }
+
+    function startSubtitles(discId, mode, model, replaceId) {
+      if (!discId) return;
+      btnStartSubs.disabled = true;
+      subErrorMsg.style.display = 'none';
+      api('/api/subtitles/start', {
+        disc: discId,
+        mode: mode,
+        model: model,
+        replace_id: replaceId || '',
+      })
+        .then(r => r.json().then(d => ({ ok: r.ok, data: d })))
+        .then(({ ok, data }) => {
+          if (!ok) {
+            subErrorMsg.textContent = (data && data.error) || 'Failed to start subtitle generation.';
+            subErrorMsg.style.display = 'block';
+            subProgressBox.classList.add('visible');
+            btnStartSubs.disabled = false;
+            return;
+          }
+          subtitlePrefs = { mode: mode, model: model };
+          lastSubState = 'running';
+          pollSubtitleStatus();
+        })
+        .catch(err => {
+          subErrorMsg.textContent = 'Request failed: ' + err;
+          subErrorMsg.style.display = 'block';
+          subProgressBox.classList.add('visible');
+          btnStartSubs.disabled = false;
+        });
+    }
+
+    if (subModeSelect) subModeSelect.onchange = updateStartSubsLabel;
+    document.getElementById('btn-close-subs').onclick = closeSubtitlesModal;
+    btnDoneSubs.onclick = closeSubtitlesModal;
+    btnStartSubs.onclick = () => startSubtitles(activeSubDiscId, subModeSelect.value, subModelSelect.value, '');
+    btnCancelSubs.onclick = () => {
+      api('/api/subtitles/cancel', {}).then(() => pollSubtitleStatus()).catch(() => {});
+    };
+    subtitlesModal.addEventListener('click', (e) => {
+      if (e.target === subtitlesModal) closeSubtitlesModal();
     });
 
     function connectLibrarySSE() {

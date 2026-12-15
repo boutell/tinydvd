@@ -571,6 +571,8 @@ def enrich_movie(package: str, title: str | None = None, year: int | None = None
     meta["disc_id"] = disc_id or existing.get("disc_id", "")
     if max_year:
         meta["disc_mastered"] = mastered
+    if isinstance(existing.get("auto_subtitles"), list) and existing["auto_subtitles"]:
+        meta["auto_subtitles"] = existing["auto_subtitles"]
     for key, val in (overrides or {}).items():
         if val:
             meta[key] = val

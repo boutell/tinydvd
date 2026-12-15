@@ -14,6 +14,9 @@
 #                                  (dvdbackup + libdvdcss) without asking
 #   ./install --without-libdvdcss  Don't offer it (by default you're asked once
 #                                  if it isn't installed yet)
+#   ./install --with-subtitles     Also install optional automatic subtitling
+#                                  (faster-whisper + ~1.5 GB medium model; needs Python >= 3.9)
+#   ./install --without-subtitles  Don't offer automatic subtitling
 #   ./install --app-dir <dir>      macOS: put TinyDVD.app here (default: /Applications,
 #                                  or ~/Applications if the prefix is in your home folder)
 #   ./install --uninstall          Remove everything this script installed
@@ -25,6 +28,8 @@ PREFIX="/usr/local"
 CUSTOM_PYTHON="${TINYDVD_PYTHON:-}"
 INSTALL_DEPS=1
 DVDCSS_FLAG=""
+SUBTITLES_FLAG=""
+INSTALL_SUBTITLES="${TINYDVD_SUBTITLES:-}"
 UNINSTALL=0
 MAC_APP_DIR="${TINYDVD_MAC_APP_DIR:-}"
 APP_DIR_GIVEN="${TINYDVD_MAC_APP_DIR:-}"
@@ -43,6 +48,10 @@ while [[ $# -gt 0 ]]; do
             ;;
         --with-libdvdcss|--without-libdvdcss)
             DVDCSS_FLAG="$1"
+            shift
+            ;;
+        --with-subtitles|--without-subtitles)
+            SUBTITLES_FLAG="$1"
             shift
             ;;
         --prefix)
@@ -84,7 +93,7 @@ while [[ $# -gt 0 ]]; do
             shift
             ;;
         -h|--help)
-            sed -n '2,15p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+            sed -n '2,22p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
             exit 0
             ;;
         *)
@@ -373,6 +382,39 @@ if [[ "$UNINSTALL" -eq 0 ]]; then
     elif [[ -z "$BASE_PYTHON" ]]; then
         BASE_PYTHON="$(find_compatible_python)"
     fi
+
+    if [[ "$SUBTITLES_FLAG" == "--with-subtitles" ]]; then
+        INSTALL_SUBTITLES=1
+    elif [[ "$SUBTITLES_FLAG" == "--without-subtitles" ]]; then
+        INSTALL_SUBTITLES=0
+    elif [[ -z "$INSTALL_SUBTITLES" ]]; then
+        if "${LIB_DIR}/venv/bin/python3" -c "import faster_whisper" >/dev/null 2>&1; then
+            INSTALL_SUBTITLES=1
+        elif [[ -t 0 ]]; then
+            echo ""
+            printf "Install optional automatic subtitling (faster-whisper + ~1.5 GB medium model)? [y/N] "
+            sub_reply=""
+            read -r sub_reply || true
+            case "$sub_reply" in
+                y|Y|yes|YES|Yes) INSTALL_SUBTITLES=1 ;;
+                *) INSTALL_SUBTITLES=0 ;;
+            esac
+        else
+            INSTALL_SUBTITLES=0
+        fi
+    fi
+
+    if [[ "${INSTALL_SUBTITLES:-0}" == "1" ]]; then
+        if ! "${BASE_PYTHON}" -c "import sys; raise SystemExit(0 if sys.version_info >= (3, 9) else 1)" >/dev/null 2>&1; then
+            echo "Error: optional automatic subtitling (faster-whisper) requires Python >= 3.9, but found ${BASE_PYTHON}." >&2
+            if [[ "$OS" == "Darwin" ]]; then
+                echo "Run 'brew install python@3.12' or pass '--python /path/to/python3.12', or re-run with '--without-subtitles'." >&2
+            else
+                echo "Pass '--python /path/to/python3.9+' or re-run with '--without-subtitles'." >&2
+            fi
+            exit 1
+        fi
+    fi
 fi
 
 # TinyDVD.app needs a Python that can be embedded; without one, only the app is skipped
@@ -387,8 +429,11 @@ explain_sudo() {
         echo "=== Administrator rights needed ==="
         echo "TinyDVD is built (as you). Copying it into ${PREFIX} needs administrator"
         echo "rights, so sudo will ask for your password. As root, this script only writes:"
-        echo "  ${BIN_DIR}: tinydvd, convert-to-tinydvd, tinydvd-set-thumbnail, tinydvd-thumbnailer"
+        echo "  ${BIN_DIR}: tinydvd, convert-to-tinydvd, tinydvd-set-thumbnail, tinydvd-thumbnailer, tinydvd-subtitles"
         echo "  ${LIB_DIR}: the player library, its Python scripts and a private Python environment"
+        if [[ "${INSTALL_SUBTITLES:-0}" == "1" ]]; then
+            echo "    (including faster-whisper and the medium Whisper model under ${LIB_DIR}/whisper-models)"
+        fi
         if [[ "$OS" == "Linux" ]]; then
             echo "  ${SHARE_DIR}: the app launcher, the .tdvd file type (with tinydvd as its"
             echo "    default app), icons and the file-manager thumbnailer"
@@ -424,7 +469,9 @@ explain_sudo() {
 if needs_sudo; then
     explain_sudo
     if [[ "$UNINSTALL" -eq 0 ]]; then
-        exec sudo TINYDVD_BASE_PYTHON="${BASE_PYTHON}" TINYDVD_ALREADY_BUILT=1 "${BASH_SOURCE[0]}" ${ORIG_ARGS[@]+"${ORIG_ARGS[@]}"}
+        exec sudo TINYDVD_BASE_PYTHON="${BASE_PYTHON}" TINYDVD_ALREADY_BUILT=1 \
+            TINYDVD_SUBTITLES="${INSTALL_SUBTITLES:-0}" \
+            "${BASH_SOURCE[0]}" ${ORIG_ARGS[@]+"${ORIG_ARGS[@]}"}
     else
         exec sudo TINYDVD_USER_CONFIG="${USER_CONFIG}" \
             "${BASH_SOURCE[0]}" ${ORIG_ARGS[@]+"${ORIG_ARGS[@]}"}
@@ -533,7 +580,8 @@ if [[ "$UNINSTALL" -eq 1 ]]; then
     [[ -d "$LIB_DIR" ]] && FOUND=1
     if [[ "$OS" == "Linux" ]]; then stop_web_service; fi
     for name in tinydvd tinydvd-player convert-to-tinydvd tinydvd-thumbnailer \
-                tinydvd-set-thumbnail tinydvd-add-thumbnail tinydvd-web-service; do
+                tinydvd-set-thumbnail tinydvd-add-thumbnail tinydvd-web-service \
+                tinydvd-subtitles; do
         f="${BIN_DIR}/${name}"
         [[ -e "$f" || -L "$f" ]] || continue
         if is_our_command "$f"; then
@@ -608,20 +656,47 @@ install -d "${BIN_DIR}" "${LIB_DIR}" "${LIB_DIR}/scripts"
 
 VENV_DIR="${LIB_DIR}/venv"
 echo "Python venv -> ${VENV_DIR} (base: ${BASE_PYTHON})"
-if "${BASE_PYTHON}" -m venv --clear --without-pip "${VENV_DIR}" 2>/dev/null; then
+if [[ "${INSTALL_SUBTITLES:-0}" == "1" ]]; then
+    if ! "${BASE_PYTHON}" -m venv --clear "${VENV_DIR}"; then
+        echo "Error: Failed to create Python venv with pip at ${VENV_DIR}." >&2
+        echo "On Debian/Ubuntu install python3-venv, or re-run with '--without-subtitles'." >&2
+        exit 1
+    fi
     if [[ ! -x "${VENV_DIR}/bin/python3" && -x "${VENV_DIR}/bin/python" ]]; then
         ln -sf python "${VENV_DIR}/bin/python3"
     fi
 else
-    echo "Note: python -m venv unavailable; pinning direct symlink in ${VENV_DIR}/bin/python3"
-    rm -rf "${VENV_DIR}"
-    install -d "${VENV_DIR}/bin"
-    ln -sf "${BASE_PYTHON}" "${VENV_DIR}/bin/python3"
+    if "${BASE_PYTHON}" -m venv --clear --without-pip "${VENV_DIR}" 2>/dev/null; then
+        if [[ ! -x "${VENV_DIR}/bin/python3" && -x "${VENV_DIR}/bin/python" ]]; then
+            ln -sf python "${VENV_DIR}/bin/python3"
+        fi
+    else
+        echo "Note: python -m venv unavailable; pinning direct symlink in ${VENV_DIR}/bin/python3"
+        rm -rf "${VENV_DIR}"
+        install -d "${VENV_DIR}/bin"
+        ln -sf "${BASE_PYTHON}" "${VENV_DIR}/bin/python3"
+    fi
+    if [[ "$SUBTITLES_FLAG" == "--without-subtitles" ]]; then
+        rm -rf "${LIB_DIR}/whisper-models"
+    fi
 fi
 VENV_PYTHON="${VENV_DIR}/bin/python3"
 if [[ ! -x "$VENV_PYTHON" ]]; then
     echo "Error: Failed to provision ${VENV_PYTHON}" >&2
     exit 1
+fi
+
+if [[ "${INSTALL_SUBTITLES:-0}" == "1" ]]; then
+    echo "Installing optional automatic subtitling (faster-whisper) -> ${VENV_DIR}"
+    if ! "${VENV_PYTHON}" -m pip install --upgrade faster-whisper; then
+        echo "Error: Failed to install faster-whisper into ${VENV_DIR}." >&2
+        if [[ "$OS" == "Darwin" ]]; then
+            echo "Try 'brew install python@3.12' and pass '--python /opt/homebrew/opt/python@3.12/bin/python3.12', or re-run with '--without-subtitles'." >&2
+        else
+            echo "Try passing '--python /path/to/python3.12', or re-run with '--without-subtitles'." >&2
+        fi
+        exit 1
+    fi
 fi
 
 echo "Runtime -> ${LIB_DIR}"
@@ -645,6 +720,7 @@ RUNTIME_SCRIPTS=(
     tinydvd_library.py
     tinydvd_metadata.py
     tinydvd_mp4.py
+    tinydvd_subtitles.py
     tinydvd_web_server.py
     convert-to-tinydvd.py
     tinydvd-thumbnailer.py
@@ -654,6 +730,17 @@ for s in "${RUNTIME_SCRIPTS[@]}"; do
     install -m 755 "${ROOT_DIR}/scripts/${s}" "${LIB_DIR}/scripts/${s}"
 done
 "${VENV_PYTHON}" -m py_compile "${LIB_DIR}"/scripts/*.py
+
+if [[ "${INSTALL_SUBTITLES:-0}" == "1" ]]; then
+    echo "Downloading Whisper 'medium' subtitle model -> ${LIB_DIR}/whisper-models"
+    if ! "${VENV_PYTHON}" "${LIB_DIR}/scripts/tinydvd_subtitles.py" \
+            --download-model medium --model-dir "${LIB_DIR}/whisper-models"; then
+        echo "Error: Failed to download the Whisper medium model." >&2
+        echo "Re-run with '--without-subtitles' if you are offline or prefer to skip it." >&2
+        exit 1
+    fi
+    chmod -R a+rX "${LIB_DIR}/whisper-models"
+fi
 
 write_wrapper() {
     local name="$1"
@@ -673,6 +760,7 @@ write_wrapper "convert-to-tinydvd" "convert-to-tinydvd.py"
 write_wrapper "tinydvd-thumbnailer" "tinydvd-thumbnailer.py"
 write_wrapper "tinydvd-set-thumbnail" "tinydvd-set-thumbnail.py"
 ln -sf tinydvd-set-thumbnail "${BIN_DIR}/tinydvd-add-thumbnail"
+write_wrapper "tinydvd-subtitles" "tinydvd_subtitles.py"
 
 if [[ "$OS" == "Linux" ]]; then
     install -d "${APP_DIR}" "${MIME_DIR}" "${THUMB_DIR}"

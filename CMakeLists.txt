@@ -205,7 +205,8 @@ add_test(NAME metadata_lookup COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/
 add_test(NAME transcoder COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/test_transcode.py)
 add_test(NAME av_sync COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/test_av_sync.py)
 add_test(NAME captions COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/test_captions.py)
-set_tests_properties(mvob_parser spu_compositor dvd_vm mpv_playback web_server archive_helpers transcoder av_sync
+add_test(NAME auto_subtitles COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/test_subtitles.py)
+set_tests_properties(mvob_parser spu_compositor dvd_vm mpv_playback web_server archive_helpers transcoder av_sync captions auto_subtitles
                      PROPERTIES TIMEOUT 300)
 
 # Installing is done by ./install, which also sets up the Python runtime and

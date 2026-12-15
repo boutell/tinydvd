@@ -855,6 +855,55 @@ def test_desktop_ui_helpers(core: TinyDVDCore, tdvd_path: str) -> None:
             ui.tf_search.set_text("")
             ui.sync_catalog_snapshot()
 
+            # Subtitle management modal & import modal subtitle controls
+            ui.compute_layout_rects(1280, 800, False)
+            assert ui.card_sub_hits, "Expected Subs button hit box on library card"
+            sub_btn_rect, _ = ui.card_sub_hits[0]
+            sbx, sby = _rect_center(sub_btn_rect)
+            consumed, _, _, _ = ui.handle_event(
+                DesktopUIEvent(type=EVT_MOUSE_DOWN, x=sbx, y=sby, button=SDL_BUTTON_LEFT, clicks=1),
+                1280, 800, False,
+            )
+            assert consumed and ui.sub_modal_open
+            ui.compute_layout_rects(1280, 800, False)
+            assert ui.r_sub_box.w > 0 and ui.r_sub_close.w > 0 and ui.r_sub_done.w > 0
+            ev = DesktopUIEvent(type=EVT_KEYDOWN, keysym=SDLK_ESCAPE)
+            consumed, _, _, _ = ui.handle_event(ev, 1280, 800, False)
+            assert consumed and not ui.sub_modal_open
+
+            import tinydvd_subtitles as _subs_mod
+            _orig_sub_avail = _subs_mod.is_available
+            try:
+                _subs_mod.is_available = lambda: True
+                ui.open_subtitles_modal(ui.items_snapshot[0])
+                ui.compute_layout_rects(1280, 800, False)
+                assert ui.r_sub_modes and ui.r_sub_models and ui.r_sub_start.w > 0
+                for mode_val, mr in ui.r_sub_modes:
+                    if mode_val == "english":
+                        mx, my = _rect_center(mr)
+                        ui.handle_event(
+                            DesktopUIEvent(type=EVT_MOUSE_DOWN, x=mx, y=my, button=SDL_BUTTON_LEFT, clicks=1),
+                            1280, 800, False,
+                        )
+                        assert ui.sub_mode == "english"
+                        break
+                ui.close_subtitles_modal()
+
+                ui.open_import_modal()
+                ui.import_auto_subs_checked = False
+                ui.compute_layout_rects(1280, 800, False)
+                abx, aby = _rect_center(ui.r_modal_auto_subs)
+                ui.handle_event(
+                    DesktopUIEvent(type=EVT_MOUSE_DOWN, x=abx, y=aby, button=SDL_BUTTON_LEFT, clicks=1),
+                    1280, 800, False,
+                )
+                assert ui.import_auto_subs_checked is True
+                ui.compute_layout_rects(1280, 800, False)
+                assert ui.r_modal_sub_modes and ui.r_modal_sub_models
+                ui.close_import_modal()
+            finally:
+                _subs_mod.is_available = _orig_sub_avail
+
             # Import dialog prefill tracks disc insertion, swaps, ejects, and preserves manual edits
             import tinydvd_desktop_ui as _ui_mod
             _orig_detect = _ui_mod.detect_default_source
@@ -1214,12 +1263,22 @@ def test_auth_and_request_rules(core: TinyDVDCore, tdvd_path: str) -> None:
         print("  - Cross-site POST refused, GET can't change state: OK")
 
         st, _, body = http_get(server, "/api/library")
-        assert json.loads(body)["import_enabled"] is False
+        lib_data = json.loads(body)
+        assert lib_data["import_enabled"] is False
+        assert "subtitles_available" in lib_data and "subtitle_prefs" in lib_data
         st, _, _ = http_post_json(server, "/api/import/start", {"source": "/"})
         assert st == 403
         st, _, body = http_get(server, "/api/import/status")
         assert json.loads(body) ["enabled"] is False
-        print("  - Web import off by default: OK")
+        st, _, _ = http_get(server, "/api/subtitles/status", auth=False)
+        assert st == 401
+        st, _, _ = http_post_json(server, "/api/subtitles/start", {"disc_id": "x"})
+        assert st == 403
+        st, _, _ = http_post_json(server, "/api/subtitles/cancel", {})
+        assert st == 403
+        st, _, body = http_get(server, "/api/subtitles/status")
+        assert json.loads(body)["enabled"] is False
+        print("  - Web import & subtitle generation off by default: OK")
 
         st, hdrs, _ = http_get(server, "/logout", method="POST", body=b"{}",
                                headers={"Content-Type": "application/json"})
@@ -1230,6 +1289,101 @@ def test_auth_and_request_rules(core: TinyDVDCore, tdvd_path: str) -> None:
     finally:
         server.stop()
         shutil.rmtree(lib_dir, ignore_errors=True)
+
+
+def test_auto_subtitles_web(core: TinyDVDCore, tdvd_path: str) -> None:
+    print("Testing Web automatic subtitle serving, WebSocket tracks & API validation...")
+    import tinydvd_archive
+
+    tmp_tdvd = os.path.join(tempfile.gettempdir(), f"tdvd_web_sub_{os.getpid()}.tdvd")
+    shutil.copy2(tdvd_path, tmp_tdvd)
+    vtt_bytes = b"WEBVTT\n\n00:00:01.000 --> 00:00:05.000\nWeb Test Subtitle\n\n"
+    meta = tinydvd_archive.read_metadata(tmp_tdvd)
+    meta["auto_subtitles"] = [{
+        "id": "auto_en",
+        "language": "en",
+        "language_name": "English",
+        "source_language": "ja",
+        "source_language_name": "Japanese",
+        "mode": "english",
+        "model": "medium",
+        "files": {"VTS_01": "VTS_01_SUB_auto_en.vtt"},
+    }]
+    tinydvd_archive.write_members(
+        tmp_tdvd,
+        {
+            "VTS_01_SUB_auto_en.vtt": vtt_bytes,
+            tinydvd_archive.METADATA_NAME: json.dumps(meta).encode("utf-8"),
+        },
+    )
+
+    server = make_server(core, tmp_tdvd, allow_import=True)
+    try:
+        st, _, body = http_get(server, "/api/library")
+        assert st == 200
+        lib_data = json.loads(body)
+        item = lib_data["items"][0]
+        disc = item["id"]
+        assert item["auto_subtitles"] and item["auto_subtitles"][0]["id"] == "auto_en"
+
+        # GET /api/media/*.vtt
+        st, hdrs, raw_vtt = http_get(server, f"/api/media/VTS_01_SUB_auto_en.vtt?disc={disc}")
+        assert st == 200
+        assert "text/vtt" in hdrs.get("content-type", "")
+        assert raw_vtt == vtt_bytes
+
+        for bad_vtt in ("../VTS_01_SUB_auto_en.vtt", "VTS_01_SUB_bad!.vtt"):
+            st_bad, _, _ = http_get(server, f"/api/media/{bad_vtt}?disc={disc}")
+            assert st_bad in (400, 404), (bad_vtt, st_bad)
+
+        # WebSocket video_load advertises subtitle track & cycle_subs notifies subtitle_track
+        sock, tid = ws_connect(server, "/ws?session=sub_viewer")
+        msgs = ws_read_messages(sock, 1.5)
+        loads = [m for m in msgs if m.get("type") == "video_load"]
+        assert loads and loads[-1].get("subtitles"), loads
+        sub_entry = loads[-1]["subtitles"][0]
+        assert sub_entry["id"] == 1
+        assert sub_entry["lang"] == "en"
+        assert sub_entry["url"].startswith("/api/media/VTS_01_SUB_auto_en.vtt?disc=")
+
+        seen_tracks = []
+        for _ in range(4):
+            ws_send_masked_text(sock, '{"type":"key","key":"cycle_subs"}')
+            for m in ws_read_messages(sock, 0.4):
+                if m.get("type") == "subtitle_track":
+                    seen_tracks.append(m.get("track"))
+        sock.close()
+        tid.join(timeout=5.0)
+        assert -1 in seen_tracks and 1 in seen_tracks and 0 in seen_tracks, seen_tracks
+
+        # /api/subtitles/* validation
+        import tinydvd_subtitles as _subs_mod
+        orig_sub_avail = _subs_mod.is_available
+        try:
+            _subs_mod.is_available = lambda: False
+            st, _, body = http_get(server, "/api/subtitles/status")
+            assert st == 200 and json.loads(body)["enabled"] is True
+            st, _, body = http_post_json(server, "/api/subtitles/start", {"disc": disc, "mode": "source", "model": "medium"})
+            assert st == 409 and "--with-subtitles" in json.loads(body)["error"]
+
+            _subs_mod.is_available = lambda: True
+            st, _, _ = http_post_json(server, "/api/subtitles/start", {"disc": "missing", "mode": "source", "model": "medium"})
+            assert st == 404
+            st, _, _ = http_post_json(server, "/api/subtitles/start", {"disc": disc, "mode": "invalid", "model": "medium"})
+            assert st == 409
+            st, _, _ = http_post_json(server, "/api/subtitles/start", {"disc": disc, "mode": "source", "model": "bogus"})
+            assert st == 409
+        finally:
+            _subs_mod.is_available = orig_sub_avail
+        st, _, body = http_post_json(server, "/api/subtitles/cancel", {})
+        assert st == 200 and json.loads(body)["status"] == "cancelling"
+        print("  - Web VTT serving, WS subtitle tracks & subtitle API validation: OK")
+    finally:
+        server.stop()
+        try:
+            os.unlink(tmp_tdvd)
+        except OSError:
+            pass
 
 
 def main() -> int:
@@ -1245,6 +1399,7 @@ def main() -> int:
     test_library_directory_filtering_and_sse(core, tdvd)
     test_library_waits_for_pick(core, tdvd)
     test_hls_streaming(core, tdvd)
+    test_auto_subtitles_web(core, tdvd)
     test_mp4_reader_errors()
     test_import_dvd_workflow(core)
     test_duplicate_dvd_import_disambiguation(core)

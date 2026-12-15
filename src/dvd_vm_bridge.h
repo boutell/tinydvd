@@ -134,6 +134,8 @@ bool dvd_vm_bridge_is_paused(dvd_vm_bridge_t *bridge);
  */
 void dvd_vm_bridge_set_paused(dvd_vm_bridge_t *bridge, bool paused);
 
+const char *dvd_vm_lang_name(const char *code);
+
 #ifdef __cplusplus
 }
 #endif
