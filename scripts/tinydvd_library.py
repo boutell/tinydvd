@@ -508,6 +508,7 @@ class CatalogItem:
     genres: str = ""
     overview: str = ""
     auto_subtitles: list[dict] = field(default_factory=list)
+    disc_subtitles: list[dict] = field(default_factory=list)
 
     def to_api_dict(self) -> dict:
         return {
@@ -522,6 +523,7 @@ class CatalogItem:
             "genres": self.genres,
             "overview": self.overview,
             "auto_subtitles": self.auto_subtitles,
+            "disc_subtitles": self.disc_subtitles,
         }
 
 
@@ -813,6 +815,7 @@ def _load_item(path: str) -> CatalogItem:
         [dict(entry) for entry in raw_subs if isinstance(entry, dict)]
         if isinstance(raw_subs, list) else []
     )
+    disc_subtitles = tinydvd_subtitles.detect_disc_subtitles(path)
 
     return CatalogItem(
         id=disc_id_for_path(path),
@@ -827,6 +830,7 @@ def _load_item(path: str) -> CatalogItem:
         genres=_flatten_meta_field(meta.get("genres"))[:127],
         overview=_flatten_meta_field(meta.get("overview"))[:1023],
         auto_subtitles=auto_subtitles,
+        disc_subtitles=disc_subtitles,
     )
 
 
@@ -875,6 +879,7 @@ class TinyDVDLibrary:
         # Automatic subtitle job state
         self.sub_state: int = SUB_IDLE
         self.sub_active: bool = False
+        self.sub_job_id: int = 0
         self.sub_cancel_requested: bool = False
         self.sub_proc: subprocess.Popen | None = None
         self.sub_thread: threading.Thread | None = None
@@ -1328,12 +1333,14 @@ class TinyDVDLibrary:
             elapsed = int(time.time() - self.sub_start_time) if self.sub_start_time > 0 else 0
             return {
                 "available": tinydvd_subtitles.is_available(),
+                "hf_token_configured": tinydvd_subtitles.has_hf_token(),
                 "models": list(tinydvd_subtitles.SUPPORTED_MODELS),
                 "default_mode": prefs["mode"],
                 "default_model": prefs["model"],
                 "state_code": self.sub_state,
                 "state": SUB_STATE_NAMES.get(self.sub_state, "idle"),
                 "active": self.sub_active,
+                "job_id": self.sub_job_id,
                 "elapsed_sec": elapsed,
                 "disc_id": self.sub_disc_id,
                 "disc_title": self.sub_disc_title,
@@ -1381,6 +1388,7 @@ class TinyDVDLibrary:
                 return False, "A subtitle job is already in progress."
             self.sub_state = SUB_RUNNING
             self.sub_active = True
+            self.sub_job_id += 1
             self.sub_cancel_requested = False
             self.sub_proc = None
             self.sub_start_time = int(time.time())
@@ -1498,7 +1506,7 @@ class TinyDVDLibrary:
         self._notify_subtitle_change()
 
     def start_import(self, source: str, title: str = "", skip_enrichment: bool = False,
-                     replace: str = "", auto_subtitles: str = "", whisper_model: str = "") -> tuple[bool, str]:
+                     replace: str = "") -> tuple[bool, str]:
         """
         Start importing source. If its name is taken, the new one is saved
         beside the old one ("<name> (2).tdvd"), unless replace is that file
@@ -1526,17 +1534,6 @@ class TinyDVDLibrary:
         # A disc mounted from a drive is ripped from the drive (see
         # optical_device_for); its folder name still makes the title
         rip_src = optical_device_for(src) or src
-
-        sub_mode = (auto_subtitles or "").strip()
-        sub_model = (whisper_model or tinydvd_subtitles.DEFAULT_MODEL).strip()
-        if sub_mode:
-            if not tinydvd_subtitles.is_available():
-                return False, "Automatic subtitling requires faster-whisper (reinstall with './install --with-subtitles')."
-            if sub_mode not in tinydvd_subtitles.SUPPORTED_MODES:
-                return False, f"Invalid subtitle mode: {sub_mode}"
-            if sub_model not in tinydvd_subtitles.SUPPORTED_MODELS:
-                return False, f"Unsupported Whisper model: {sub_model}"
-            tinydvd_subtitles.save_preferences(mode=sub_mode, model=sub_model)
 
         with self.sub_lock:
             if self.sub_active:
@@ -1588,7 +1585,7 @@ class TinyDVDLibrary:
         self._notify_import_change()
         t = threading.Thread(
             target=self._import_worker,
-            args=(rip_src, desired_output, stem, convert_script, bool(skip_enrichment), replace_output, sub_mode, sub_model),
+            args=(rip_src, desired_output, stem, convert_script, bool(skip_enrichment), replace_output),
             name="tdvd-import-worker",
             daemon=True,
         )
@@ -1672,7 +1669,7 @@ class TinyDVDLibrary:
 
     def _import_worker(
         self, src: str, desired_output: str, stem: str, convert_script: str, skip_enrichment: bool,
-        replace_output: str = "", auto_subtitles: str = "", whisper_model: str = "",
+        replace_output: str = "",
     ) -> None:
         rip_tmp_dir = None
         conv_input = src
@@ -1782,9 +1779,6 @@ class TinyDVDLibrary:
             if replace_output and replace_output == desired_output:
                 cmd.append("--replace")
                 self._append_log(f">>> Replacing {os.path.basename(desired_output)}, as confirmed")
-            if auto_subtitles:
-                cmd += ["--auto-subtitles", auto_subtitles, "--whisper-model",
-                        whisper_model or tinydvd_subtitles.DEFAULT_MODEL]
 
             def on_convert_line(s: str) -> None:
                 nonlocal final_archive

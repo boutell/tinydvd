@@ -876,8 +876,12 @@ def test_desktop_ui_helpers(core: TinyDVDCore, tdvd_path: str) -> None:
             try:
                 _subs_mod.is_available = lambda: True
                 ui.open_subtitles_modal(ui.items_snapshot[0])
+                disc_subs = ui.items_snapshot[0].disc_subtitles
+                assert any(s.get("type") == "dvd" and s.get("language") == "en" for s in disc_subs), disc_subs
+                assert any(s.get("type") == "line21" for s in disc_subs), disc_subs
                 ui.compute_layout_rects(1280, 800, False)
                 assert ui.r_sub_modes and ui.r_sub_models and ui.r_sub_start.w > 0
+                assert ui.r_sub_hf_token.w > 0 and ui.r_sub_hf_save.w > 0
                 for mode_val, mr in ui.r_sub_modes:
                     if mode_val == "english":
                         mx, my = _rect_center(mr)
@@ -887,20 +891,24 @@ def test_desktop_ui_helpers(core: TinyDVDCore, tdvd_path: str) -> None:
                         )
                         assert ui.sub_mode == "english"
                         break
-                ui.close_subtitles_modal()
 
-                ui.open_import_modal()
-                ui.import_auto_subs_checked = False
+                # When generation just finished for this modal open, Regenerate must NOT be offered;
+                # once closed and reopened later, it should be offered again.
+                from tinydvd_library import SUB_DONE
+                with lib.sub_lock:
+                    lib.sub_state = SUB_DONE
+                    lib.sub_active = False
+                    lib.sub_job_id = 42
+                    lib.sub_disc_id = ui.items_snapshot[0].id
+                ui.dismissed_sub_job_id = 0
                 ui.compute_layout_rects(1280, 800, False)
-                abx, aby = _rect_center(ui.r_modal_auto_subs)
-                ui.handle_event(
-                    DesktopUIEvent(type=EVT_MOUSE_DOWN, x=abx, y=aby, button=SDL_BUTTON_LEFT, clicks=1),
-                    1280, 800, False,
-                )
-                assert ui.import_auto_subs_checked is True
+                assert ui.r_sub_start.w == 0 and ui.r_sub_regen_hits == []
+                ui.close_subtitles_modal()
+                assert ui.dismissed_sub_job_id == 42
+                ui.open_subtitles_modal(ui.items_snapshot[0])
                 ui.compute_layout_rects(1280, 800, False)
-                assert ui.r_modal_sub_modes and ui.r_modal_sub_models
-                ui.close_import_modal()
+                assert ui.r_sub_start.w > 0
+                ui.close_subtitles_modal()
             finally:
                 _subs_mod.is_available = _orig_sub_avail
 
@@ -1145,6 +1153,7 @@ def test_desktop_ui_helpers(core: TinyDVDCore, tdvd_path: str) -> None:
                 (pui.r_hud_play_pause, b"toggle_pause"),
                 (pui.r_hud_prev_chap, b"prev_chapter"),
                 (pui.r_hud_next_chap, b"next_chapter"),
+                (pui.r_hud_skip, b"skip"),
                 (pui.r_hud_menu, b"menu"),
                 (pui.r_hud_subs, b"cycle_subs"),
                 (pui.r_hud_audio, b"cycle_audio"),
@@ -1276,6 +1285,11 @@ def test_auth_and_request_rules(core: TinyDVDCore, tdvd_path: str) -> None:
         assert st == 403
         st, _, _ = http_post_json(server, "/api/subtitles/cancel", {})
         assert st == 403
+        st, _, _ = http_get(server, "/api/subtitles/settings", method="POST", auth=False,
+                           body=b'{"hf_token":"x"}', headers={"Content-Type": "application/json"})
+        assert st == 401
+        st, _, _ = http_post_json(server, "/api/subtitles/settings", {"hf_token": "x"})
+        assert st == 403
         st, _, body = http_get(server, "/api/subtitles/status")
         assert json.loads(body)["enabled"] is False
         print("  - Web import & subtitle generation off by default: OK")
@@ -1325,6 +1339,8 @@ def test_auto_subtitles_web(core: TinyDVDCore, tdvd_path: str) -> None:
         item = lib_data["items"][0]
         disc = item["id"]
         assert item["auto_subtitles"] and item["auto_subtitles"][0]["id"] == "auto_en"
+        assert any(s.get("type") == "dvd" and s.get("language") == "en" for s in item["disc_subtitles"]), item["disc_subtitles"]
+        assert any(s.get("type") == "line21" for s in item["disc_subtitles"]), item["disc_subtitles"]
 
         # GET /api/media/*.vtt
         st, hdrs, raw_vtt = http_get(server, f"/api/media/VTS_01_SUB_auto_en.vtt?disc={disc}")
@@ -1377,6 +1393,29 @@ def test_auto_subtitles_web(core: TinyDVDCore, tdvd_path: str) -> None:
             _subs_mod.is_available = orig_sub_avail
         st, _, body = http_post_json(server, "/api/subtitles/cancel", {})
         assert st == 200 and json.loads(body)["status"] == "cancelling"
+
+        # /api/subtitles/settings HuggingFace token storage (isolated config_dir)
+        cfg_tmp = tempfile.mkdtemp(prefix="tdvd_web_cfg_")
+        orig_cfg_dir = _subs_mod.config_dir
+        orig_env_tok = os.environ.pop("HF_TOKEN", None)
+        try:
+            _subs_mod.config_dir = lambda: cfg_tmp
+            st, _, body = http_post_json(server, "/api/subtitles/settings", {"hf_token": "hf_web_tok"})
+            assert st == 200 and json.loads(body)["hf_token_configured"] is True
+            st, _, body = http_get(server, "/api/subtitles/status")
+            st_data = json.loads(body)
+            assert st == 200 and st_data["hf_token_configured"] is True
+            assert "hf_web_tok" not in body.decode("utf-8")
+            assert _subs_mod.load_hf_token() == "hf_web_tok"
+
+            st, _, body = http_post_json(server, "/api/subtitles/settings", {"hf_token": ""})
+            assert st == 200 and json.loads(body)["hf_token_configured"] is False
+            assert _subs_mod.load_hf_token() == ""
+        finally:
+            _subs_mod.config_dir = orig_cfg_dir
+            if orig_env_tok is not None:
+                os.environ["HF_TOKEN"] = orig_env_tok
+            shutil.rmtree(cfg_tmp, ignore_errors=True)
         print("  - Web VTT serving, WS subtitle tracks & subtitle API validation: OK")
     finally:
         server.stop()

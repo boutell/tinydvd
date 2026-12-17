@@ -258,7 +258,8 @@ static void write_nv_pck(FILE *f, uint32_t lbn, uint16_t vob_id, uint8_t c_id,
     put_be32(pci + 8, 0x00000000U);
     put_be16(pci + 0x60, hli_ss);
     if (include_btns) {
-        pci[0x72] = btn_ns;
+        pci[0x71] = btn_ns;
+        pci[0x72] = 0; /* nsl_btn_ns intentionally 0 to verify real-disc btn_ns offset */
         pci[0x74] = fosl;
         /* Col 1: sel col=[2,1,1,0] contr=[15,0,0,0] (0x2110F000), act col=0x1110F000 */
         put_be32(pci + 0x76, 0x2110F000U);
@@ -629,6 +630,16 @@ int main(int argc, char **argv) {
                "cycle subtitles: press %d showed \"%s\", expected %s", i + 1, snapshot().osd, subs_cycle[i]);
     }
     printf("Subtitle cycling (track 1, closed captions, off): OK\n");
+
+    /* Skip: jumps to the last VOBU near the end of the title, then transitions to menu */
+    seeks = snapshot().seeks;
+    dvd_vm_bridge_seek_absolute(vm, 4.0);
+    expect_position(4.0, seeks, "seek to 4 s before skip");
+    seeks = snapshot().seeks;
+    dvd_vm_bridge_skip(vm);
+    expect_position(19.5, seeks, "skip to last VOBU");
+    expect_playing(MENU_VIDEO, "skip reaches post-command -> menu");
+    printf("Skip to end of track: OK\n");
 
     EXPECT(dvd_vm_bridge_is_running(vm), "VM stopped unexpectedly");
     dvd_vm_bridge_stop(vm);

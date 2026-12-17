@@ -41,6 +41,7 @@ typedef enum {
     ACT_SEEK_ABS,
     ACT_NEXT_CHAPTER,
     ACT_PREV_CHAPTER,
+    ACT_SKIP,
     ACT_CYCLE_SUBS,
     ACT_CYCLE_AUDIO
 } user_action_type_t;
@@ -1534,6 +1535,55 @@ static bool vm_step_chapter(dvd_vm_bridge_t *b, int delta_chap) {
     return true;
 }
 
+static bool vm_skip_to_end(dvd_vm_bridge_t *b) {
+    if (!b || !b->current_pgc || b->current_pgc->nr_of_cells == 0) {
+        return false;
+    }
+    if (b->has_active_hli && b->active_hli.hl_gi.btn_ns > 0) {
+        return false;
+    }
+
+    dvd_pgc_t *pgc = b->current_pgc;
+    int last_cell = pgc->nr_of_cells;
+    const dvd_cell_playback_t *cell = &pgc->cell_playback[last_cell - 1];
+    const dvd_cell_position_t *pos = &pgc->cell_position[last_cell - 1];
+    size_t last_vobu = 0;
+    size_t last_cell_vobus = 0;
+    bool has_last_vobu = false;
+    for (size_t i = 0; i < b->vobu_count; i++) {
+        if (cell_contains_vobu(cell, pos, &b->vobu_index[i])) {
+            last_vobu = i;
+            last_cell_vobus++;
+            has_last_vobu = true;
+        }
+    }
+
+    uint8_t still_time = cell->still_time;
+    if (!has_last_vobu ||
+        (b->cell_nr == last_cell && b->current_vobu_idx == last_vobu) ||
+        (still_time > 0 && still_time != 0xFF && last_cell_vobus <= 1)) {
+        b->cell_nr = pgc->nr_of_cells + 1;
+        b->seek_target_vobu_idx = -1;
+        b->expected_next_pts_nanos = -1;
+        b->user_paused = false;
+    } else {
+        b->cell_nr = last_cell;
+        b->seek_target_vobu_idx = (int64_t)last_vobu;
+        b->current_vobu_idx = last_vobu;
+        b->expected_next_pts_nanos = -1;
+        b->user_paused = false;
+        int total_chaps = 1;
+        b->sprm[7] = (uint16_t)get_chapter_for_cell(pgc, last_cell, &total_chaps);
+    }
+
+    if (b->spu) {
+        spu_compositor_clear(b->spu);
+    }
+    emit_highlight_event(b);
+    vm_osd_message(b, "Skipping to end of track...");
+    return true;
+}
+
 static const char *iso639_name(uint16_t lang_code, char *code_out) {
     char c1 = (char)((lang_code >> 8) & 0xFF);
     char c2 = (char)(lang_code & 0xFF);
@@ -1853,6 +1903,9 @@ static bool process_pending_user_action(dvd_vm_bridge_t *b) {
     }
     if (act == ACT_PREV_CHAPTER) {
         return vm_step_chapter(b, -1);
+    }
+    if (act == ACT_SKIP) {
+        return vm_skip_to_end(b);
     }
 
     if (!b->has_active_hli || b->active_hli.hl_gi.btn_ns == 0) {
@@ -2547,6 +2600,7 @@ void dvd_vm_bridge_seek_absolute(dvd_vm_bridge_t *b, double seconds) {
 }
 void dvd_vm_bridge_next_chapter(dvd_vm_bridge_t *b)              { queue_action(b, ACT_NEXT_CHAPTER, 0, 0); }
 void dvd_vm_bridge_prev_chapter(dvd_vm_bridge_t *b)              { queue_action(b, ACT_PREV_CHAPTER, 0, 0); }
+void dvd_vm_bridge_skip(dvd_vm_bridge_t *b)                      { queue_action(b, ACT_SKIP, 0, 0); }
 void dvd_vm_bridge_cycle_subtitles(dvd_vm_bridge_t *b)           { queue_action(b, ACT_CYCLE_SUBS, 0, 0); }
 void dvd_vm_bridge_cycle_audio(dvd_vm_bridge_t *b)               { queue_action(b, ACT_CYCLE_AUDIO, 0, 0); }
 

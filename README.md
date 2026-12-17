@@ -90,6 +90,7 @@ It should be intuitive, but here's the stuff that will speed you up:
 | **`,` / `.`** *(Comma / Period)* | Seek **-10s / +10s** along the clip timeline |
 | **`0` – `9`** | Jump directly to **0% – 90%** of the current clip's timeline |
 | **`[` / `]`** or **PageUp / PageDown** | Jump to **Previous / Next Chapter** |
+| **`N`** | **Next** track (skip to the end of the current video — handy for ads and warnings) |
 | **`C`** or **`S`** | Cycle **subtitles and closed captions**: `Off` → each subtitle track the disc offers → the line-21 `Closed Captions`, when the video has them → any generated automatic subtitle tracks (`Auto — …`) → `Off` |
 | **`A`** | Cycle **Audio** tracks (`Track 1` → `Track 2` → …) |
 | **Space** *(in Clip / BOV title)* | Toggle playback pause (in a DVD menu, activates highlighted button) |
@@ -253,14 +254,11 @@ Run [`scripts/convert-to-tinydvd`](scripts/convert-to-tinydvd.py) on your ripped
 # Custom H.264 CRF quality and preset:
 ./scripts/convert-to-tinydvd ./rips/MY_MOVIE ~/Videos/MY_MOVIE.tdvd --crf 18 --preset slow
 
-# Generate automatic WebVTT subtitles during conversion (requires --with-subtitles):
-./scripts/convert-to-tinydvd ./rips/MY_MOVIE ~/Videos/MY_MOVIE.tdvd --auto-subtitles source --whisper-model medium
-
-# Add or regenerate automatic subtitles on an existing TinyDVD afterwards:
+# Add or regenerate automatic subtitles on an existing TinyDVD after import (requires --with-subtitles):
 tinydvd-subtitles ~/Videos/MY_MOVIE.tdvd --mode english --model medium
 ```
 
-Both the desktop library (`Subs` button on each movie card, plus checkboxes in the Import dialog) and the web UI (`Subtitles` button and Import dialog, when `--allow-web-import` is enabled) let you generate automatic subtitles in either the source language or English (`source` / `english`), choose a Whisper model (`small`, `medium`, `large-v2`, `large-v3`), remember your last-used choices, and replace previously generated automatic tracks cleanly via `metadata.json` without modifying existing DVD subpicture or line-21 closed caption tracks.
+After importing, both the desktop library (`Subs` button on each movie card) and the web UI (`Subtitles` button, when `--allow-web-import` is enabled) show any built-in subtitle tracks and languages already present on the disc's main program so you can decide whether to generate automatic subtitles in the source language or English (`source` / `english`), choose a Whisper model (`small`, `medium`, `large-v2`, `large-v3`), optionally save a HuggingFace token (also accepted via `--hf-token` / `HF_TOKEN`) for faster model downloads, remember your last-used choices, and replace previously generated automatic tracks cleanly via `metadata.json` without modifying existing DVD subpicture or line-21 closed caption tracks.
 
 #### Step 3: Play with `tinydvd`
 

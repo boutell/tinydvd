@@ -96,6 +96,7 @@ void dvd_vm_bridge_seek_fraction(dvd_vm_bridge_t *bridge, double fraction_0_to_1
 void dvd_vm_bridge_seek_absolute(dvd_vm_bridge_t *bridge, double seconds);
 void dvd_vm_bridge_next_chapter(dvd_vm_bridge_t *bridge);
 void dvd_vm_bridge_prev_chapter(dvd_vm_bridge_t *bridge);
+void dvd_vm_bridge_skip(dvd_vm_bridge_t *bridge);
 void dvd_vm_bridge_cycle_subtitles(dvd_vm_bridge_t *bridge);
 void dvd_vm_bridge_cycle_audio(dvd_vm_bridge_t *bridge);
 

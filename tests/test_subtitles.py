@@ -6,10 +6,13 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import struct
 import sys
 import tempfile
 import unittest
+import wave
 import zipfile
+import importlib.util
 
 ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SCRIPTS_DIR = os.path.join(ROOT_DIR, "scripts")
@@ -48,10 +51,15 @@ class TestAutoSubtitles(unittest.TestCase):
             (1.0, 2.5, "  Hello --> world  \n  line 2 "),
             (3.0, 3.5, "   "),
             (5.0, 4.0, "Clamped end"),
+            (10.0, 35.0, "Too long without next"),
+            (25.0, 45.0, "Overlaps next"),
+            (28.0, 30.0, "Next cue"),
         ]).decode("utf-8")
         self.assertTrue(vtt.startswith("WEBVTT\n\n"))
         self.assertIn("00:00:01.000 --> 00:00:02.500\nHello --\u200b> world\nline 2\n", vtt)
         self.assertIn("00:00:05.000 --> 00:00:05.100\nClamped end\n", vtt)
+        self.assertIn("00:00:10.000 --> 00:00:20.000\nToo long without next\n", vtt)
+        self.assertIn("00:00:25.000 --> 00:00:28.000\nOverlaps next\n", vtt)
         self.assertNotIn("00:00:03.000", vtt)
 
     def test_preferences_roundtrip_and_invalid_values(self) -> None:
@@ -208,6 +216,142 @@ class TestAutoSubtitles(unittest.TestCase):
         self.assertIsNotNone(enriched)
         assert enriched is not None
         self.assertEqual([x["id"] for x in enriched.get("auto_subtitles", [])], ["auto_fr"])
+
+    def test_detect_disc_subtitles_fixture(self) -> None:
+        subs = tinydvd_subtitles.detect_disc_subtitles(FIXTURE_TDVD)
+        self.assertTrue(
+            any(s["type"] == "dvd" and s["language"] == "en" and s["language_name"] == "English" for s in subs),
+            subs,
+        )
+        self.assertTrue(any(s["type"] == "line21" for s in subs), subs)
+        summary = tinydvd_subtitles.format_disc_subtitle_summary(subs)
+        self.assertIn("English (en)", summary)
+        self.assertIn("Closed Captions (Line 21)", summary)
+        self.assertEqual(tinydvd_subtitles.format_disc_subtitle_summary([]), "None detected on main program")
+
+    def test_detect_disc_subtitles_picks_longest_program(self) -> None:
+        def make_ifo(hms: tuple[int, int, int], streams: list[tuple[bytes, int, bool]], line21: bool) -> bytes:
+            def bcd(v: int) -> int:
+                return ((v // 10) << 4) | (v % 10)
+
+            buf = bytearray(4096)
+            base = 2048
+            struct.pack_into(">I", buf, 0xCC, 1)  # VTS_PGCIT at sector 1
+            struct.pack_into(">H", buf, 0x200, 0x0080 if line21 else 0x0000)
+            struct.pack_into(">H", buf, 0x254, len(streams))
+            struct.pack_into(">H", buf, base, 1)  # num_pgcs
+            struct.pack_into(">I", buf, base + 12, 16)  # pgc_off = base + 16
+            pgc_off = base + 16
+            h, m, s = hms
+            buf[pgc_off + 4] = bcd(h)
+            buf[pgc_off + 5] = bcd(m)
+            buf[pgc_off + 6] = bcd(s)
+            for idx, (lang_b, ext, avail) in enumerate(streams):
+                buf[0x256 + idx * 6 + 2:0x256 + idx * 6 + 4] = lang_b
+                buf[0x256 + idx * 6 + 5] = ext
+                struct.pack_into(">I", buf, pgc_off + 0x1C + idx * 4, 0x80000000 if avail else 0)
+            return bytes(buf)
+
+        pkg_dir = os.path.join(self.tmpdir, "MultiVTS")
+        os.makedirs(pkg_dir, exist_ok=True)
+        # VTS_01: short 30s bumper in Japanese
+        with open(os.path.join(pkg_dir, "VTS_01_0.IFO"), "wb") as f:
+            f.write(make_ifo((0, 0, 30), [(b"ja", 0, True)], True))
+        # VTS_02: 1h30m main program with EN normal, FR forced, DE unavailable slot
+        with open(os.path.join(pkg_dir, "VTS_02_0.IFO"), "wb") as f:
+            f.write(make_ifo((1, 30, 0), [(b"en", 0, True), (b"fr", 9, True), (b"de", 0, False)], False))
+
+        subs = tinydvd_subtitles.detect_disc_subtitles(pkg_dir)
+        self.assertEqual(
+            subs,
+            [
+                {"type": "dvd", "track": 1, "language": "en", "language_name": "English", "kind": ""},
+                {"type": "dvd", "track": 2, "language": "fr", "language_name": "French", "kind": "Forced"},
+            ],
+        )
+        self.assertEqual(
+            tinydvd_subtitles.format_disc_subtitle_summary(subs),
+            "English (en), French (fr) [Forced]",
+        )
+
+    def test_load_wav_float32(self) -> None:
+        if importlib.util.find_spec("numpy") is None:
+            self.skipTest("numpy not installed in this Python interpreter")
+        import numpy as np
+
+        wav_ok = os.path.join(self.tmpdir, "ok.wav")
+        samples = struct.pack("<hhh", 0, 16384, -32768)
+        with wave.open(wav_ok, "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(16000)
+            wf.writeframes(samples)
+        arr = tinydvd_subtitles._load_wav_float32(wav_ok)
+        self.assertEqual(arr.dtype, np.float32)
+        self.assertTrue(np.allclose(arr, np.array([0.0, 0.5, -1.0], dtype=np.float32)))
+
+        wav_empty = os.path.join(self.tmpdir, "empty.wav")
+        with wave.open(wav_empty, "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(16000)
+            wf.writeframes(b"")
+        arr_empty = tinydvd_subtitles._load_wav_float32(wav_empty)
+        self.assertEqual(arr_empty.dtype, np.float32)
+        self.assertEqual(arr_empty.size, 0)
+
+        wav_stereo = os.path.join(self.tmpdir, "stereo.wav")
+        with wave.open(wav_stereo, "wb") as wf:
+            wf.setnchannels(2)
+            wf.setsampwidth(2)
+            wf.setframerate(16000)
+            wf.writeframes(b"\x00\x00\x00\x00")
+        with self.assertRaises(RuntimeError):
+            tinydvd_subtitles._load_wav_float32(wav_stereo)
+
+    def test_hf_token_storage_and_env(self) -> None:
+        orig_tok = os.environ.pop("HF_TOKEN", None)
+        orig_hub_tok = os.environ.pop("HUGGING_FACE_HUB_TOKEN", None)
+        orig_home = os.environ.get("HF_HOME")
+        orig_cache = os.environ.get("HF_HUB_CACHE")
+        orig_xet = os.environ.get("HF_XET_CACHE")
+        try:
+            self.assertFalse(tinydvd_subtitles.has_hf_token())
+            self.assertEqual(tinydvd_subtitles.load_hf_token(), "")
+
+            tinydvd_subtitles.save_hf_token("  hf_test_secret_123  ")
+            self.assertTrue(tinydvd_subtitles.has_hf_token())
+            self.assertEqual(tinydvd_subtitles.load_hf_token(), "hf_test_secret_123")
+            mode = os.stat(tinydvd_subtitles.settings_path()).st_mode & 0o777
+            self.assertEqual(mode, 0o600)
+
+            cache_dir = os.path.join(self.tmpdir, "hf_models")
+            writable = os.path.join(self.tmpdir, "hf_writable")
+            tinydvd_subtitles._prepare_hf_env(cache_dir, writable_home_dir=writable)
+            self.assertEqual(os.environ.get("HF_HOME"), os.path.join(writable, ".hf_home"))
+            self.assertEqual(os.environ.get("HF_HUB_CACHE"), cache_dir)
+            self.assertEqual(os.environ.get("HF_XET_CACHE"), os.path.join(writable, ".hf_home", "xet"))
+            self.assertTrue(os.path.isdir(os.environ["HF_XET_CACHE"]))
+            self.assertEqual(os.environ.get("HF_TOKEN"), "hf_test_secret_123")
+            self.assertEqual(os.environ.get("HUGGING_FACE_HUB_TOKEN"), "hf_test_secret_123")
+
+            os.environ.pop("HF_TOKEN", None)
+            os.environ.pop("HUGGING_FACE_HUB_TOKEN", None)
+            tinydvd_subtitles.save_hf_token("")
+            self.assertNotIn("hf_token", tinydvd_subtitles._load_settings())
+            self.assertFalse(tinydvd_subtitles.has_hf_token())
+        finally:
+            for k, v in (
+                ("HF_TOKEN", orig_tok),
+                ("HUGGING_FACE_HUB_TOKEN", orig_hub_tok),
+                ("HF_HOME", orig_home),
+                ("HF_HUB_CACHE", orig_cache),
+                ("HF_XET_CACHE", orig_xet),
+            ):
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
 
 
 if __name__ == "__main__":

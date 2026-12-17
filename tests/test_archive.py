@@ -349,7 +349,8 @@ def _make_vobu(hli_ss: int, btn_ns: int, pts_sec: float, dur_sec: float) -> byte
     nv[38:42] = b"\x00\x00\x01\xbf"
     nv[44] = 0x00
     struct.pack_into(">H", nv, 45 + 0x60, hli_ss & 3)
-    nv[45 + 0x72] = btn_ns & 0x3F
+    nv[45 + 0x71] = btn_ns & 0x3F
+    nv[45 + 0x72] = 0
 
     ref = bytearray(2048)
     ref[0:4] = b"\x00\x00\x01\xba"

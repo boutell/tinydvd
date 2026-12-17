@@ -17,6 +17,7 @@
 #   ./install --with-subtitles     Also install optional automatic subtitling
 #                                  (faster-whisper + ~1.5 GB medium model; needs Python >= 3.9)
 #   ./install --without-subtitles  Don't offer automatic subtitling
+#   ./install --hf-token <token>   Optional HuggingFace token for faster model downloads
 #   ./install --app-dir <dir>      macOS: put TinyDVD.app here (default: /Applications,
 #                                  or ~/Applications if the prefix is in your home folder)
 #   ./install --uninstall          Remove everything this script installed
@@ -30,6 +31,7 @@ INSTALL_DEPS=1
 DVDCSS_FLAG=""
 SUBTITLES_FLAG=""
 INSTALL_SUBTITLES="${TINYDVD_SUBTITLES:-}"
+HF_TOKEN_VAL="${HF_TOKEN:-}"
 UNINSTALL=0
 MAC_APP_DIR="${TINYDVD_MAC_APP_DIR:-}"
 APP_DIR_GIVEN="${TINYDVD_MAC_APP_DIR:-}"
@@ -52,6 +54,18 @@ while [[ $# -gt 0 ]]; do
             ;;
         --with-subtitles|--without-subtitles)
             SUBTITLES_FLAG="$1"
+            shift
+            ;;
+        --hf-token)
+            if [[ $# -lt 2 ]]; then
+                echo "Error: --hf-token requires a token argument" >&2
+                exit 1
+            fi
+            HF_TOKEN_VAL="$2"
+            shift 2
+            ;;
+        --hf-token=*)
+            HF_TOKEN_VAL="${1#*=}"
             shift
             ;;
         --prefix)
@@ -93,7 +107,7 @@ while [[ $# -gt 0 ]]; do
             shift
             ;;
         -h|--help)
-            sed -n '2,22p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+            sed -n '2,23p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
             exit 0
             ;;
         *)
@@ -471,6 +485,7 @@ if needs_sudo; then
     if [[ "$UNINSTALL" -eq 0 ]]; then
         exec sudo TINYDVD_BASE_PYTHON="${BASE_PYTHON}" TINYDVD_ALREADY_BUILT=1 \
             TINYDVD_SUBTITLES="${INSTALL_SUBTITLES:-0}" \
+            HF_TOKEN="${HF_TOKEN_VAL}" \
             "${BASH_SOURCE[0]}" ${ORIG_ARGS[@]+"${ORIG_ARGS[@]}"}
     else
         exec sudo TINYDVD_USER_CONFIG="${USER_CONFIG}" \
@@ -734,7 +749,8 @@ done
 if [[ "${INSTALL_SUBTITLES:-0}" == "1" ]]; then
     echo "Downloading Whisper 'medium' subtitle model -> ${LIB_DIR}/whisper-models"
     if ! "${VENV_PYTHON}" "${LIB_DIR}/scripts/tinydvd_subtitles.py" \
-            --download-model medium --model-dir "${LIB_DIR}/whisper-models"; then
+            --download-model medium --model-dir "${LIB_DIR}/whisper-models" \
+            ${HF_TOKEN_VAL:+--hf-token "$HF_TOKEN_VAL"}; then
         echo "Error: Failed to download the Whisper medium model." >&2
         echo "Re-run with '--without-subtitles' if you are offline or prefer to skip it." >&2
         exit 1

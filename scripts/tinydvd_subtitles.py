@@ -16,10 +16,12 @@ import os
 import re
 import shutil
 import signal
+import struct
 import subprocess
 import sys
 import tempfile
 import time
+import wave
 from typing import Callable
 
 SCRIPTS_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -34,6 +36,7 @@ DEFAULT_MODE = "source"
 
 SUPPORTED_MODELS = ("small", "medium", "large-v2", "large-v3")
 DEFAULT_MODEL = "medium"
+MAX_CUE_DURATION_SEC = 10.0
 
 TITLE_VIDEO_RE = re.compile(r"^(VTS_\d{2})_VIDEO\.mp4$", re.IGNORECASE)
 SUB_MEMBER_RE = re.compile(r"^(VTS_\d{2})_SUB_(auto_[a-z0-9_]+)\.vtt$", re.IGNORECASE)
@@ -154,6 +157,111 @@ def language_display_name(code: str) -> str:
     return LANGUAGE_NAMES.get(clean, clean.upper() if clean != "und" else "Unknown")
 
 
+def _bcd_to_int(b: int) -> int:
+    return (b >> 4) * 10 + (b & 0x0F)
+
+
+def detect_disc_subtitles(package: str) -> list[dict]:
+    """
+    Detect built-in DVD subtitle tracks (and Line-21 closed captions) of the
+    disc's main (longest) program from VTS_NN_0.IFO.
+    """
+    best_sec = -1
+    best_data: bytes | None = None
+    best_pgc_off = 0
+
+    for n in range(1, 100):
+        data = tinydvd_archive.read_member(package, f"VTS_{n:02d}_0.IFO", 2 * 1024 * 1024)
+        if not data or len(data) < 0x320:
+            continue
+        pgci_sector = struct.unpack(">I", data[0xCC:0xD0])[0]
+        base = pgci_sector * 2048
+        if pgci_sector == 0 or base + 8 > len(data):
+            continue
+        num_pgcs = struct.unpack(">H", data[base:base + 2])[0]
+        for i in range(num_pgcs):
+            entry_off = base + 8 + i * 8
+            if entry_off + 8 > len(data):
+                break
+            pgc_off = base + struct.unpack(">I", data[entry_off + 4:entry_off + 8])[0]
+            if pgc_off + 0x9C > len(data):
+                continue
+            pb = data[pgc_off + 4:pgc_off + 8]
+            h, m, s = _bcd_to_int(pb[0]), _bcd_to_int(pb[1]), _bcd_to_int(pb[2])
+            sec = (h * 3600 + m * 60 + s) if (m < 60 and s < 60) else 0
+            if best_data is None or sec > best_sec:
+                best_sec = sec
+                best_data = data
+                best_pgc_off = pgc_off
+
+    if best_data is None:
+        return []
+
+    nr_sub = min(32, struct.unpack(">H", best_data[0x254:0x256])[0])
+    tracks: list[dict] = []
+    for idx in range(nr_sub):
+        ctl = struct.unpack(">I", best_data[best_pgc_off + 0x1C + idx * 4:best_pgc_off + 0x20 + idx * 4])[0]
+        if (ctl & 0x80000000) == 0:
+            continue
+        se = best_data[0x256 + idx * 6:0x256 + (idx + 1) * 6]
+        b0, b1 = se[2], se[3]
+        if ((65 <= b0 <= 90) or (97 <= b0 <= 122)) and ((65 <= b1 <= 90) or (97 <= b1 <= 122)):
+            lang = (chr(b0) + chr(b1)).lower()
+        else:
+            lang = "und"
+        code_ext = se[5]
+        if code_ext in (5, 6, 7):
+            kind = "CC / SDH"
+        elif code_ext == 9:
+            kind = "Forced"
+        elif code_ext in (13, 14, 15):
+            kind = "Commentary"
+        elif code_ext == 2:
+            kind = "Large"
+        elif code_ext == 3:
+            kind = "Children"
+        else:
+            kind = ""
+        tracks.append({
+            "type": "dvd",
+            "track": idx + 1,
+            "language": lang,
+            "language_name": language_display_name(lang),
+            "kind": kind,
+        })
+
+    vattr = struct.unpack(">H", best_data[0x200:0x202])[0]
+    line21_cc = ((vattr >> 7) & 1) | ((vattr >> 5) & 2)
+    if line21_cc != 0:
+        tracks.append({
+            "type": "line21",
+            "track": 0,
+            "language": "",
+            "language_name": "Closed Captions (Line 21)",
+            "kind": "CEA-608",
+        })
+    return tracks
+
+
+def format_disc_subtitle_summary(disc_subs: list[dict]) -> str:
+    """Format built-in main-program subtitle tracks for display."""
+    if not disc_subs:
+        return "None detected on main program"
+    parts: list[str] = []
+    for entry in disc_subs:
+        if entry.get("type") == "line21":
+            parts.append("Closed Captions (Line 21)")
+            continue
+        name = str(entry.get("language_name") or "Unknown")
+        code = str(entry.get("language") or "")
+        kind = str(entry.get("kind") or "")
+        label = f"{name} ({code})" if code and code != "und" else name
+        if kind:
+            label += f" [{kind}]"
+        parts.append(label)
+    return ", ".join(parts)
+
+
 def config_dir() -> str:
     if sys.platform == "darwin":
         return os.path.expanduser("~/Library/Application Support/tinydvd")
@@ -185,6 +293,64 @@ def load_preferences() -> dict:
     return {"mode": mode, "model": model}
 
 
+def _write_settings(settings: dict) -> None:
+    path = settings_path()
+    os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+    tinydvd_archive.write_file_atomically(
+        path,
+        json.dumps(settings, indent=2, ensure_ascii=False).encode("utf-8"),
+    )
+    try:
+        os.chmod(path, 0o600)
+    except OSError:
+        pass
+
+
+def load_hf_token() -> str:
+    """Return the configured HuggingFace token (settings.json, or HF_TOKEN env fallback)."""
+    raw = _load_settings()
+    tok = raw.get("hf_token")
+    if isinstance(tok, str) and tok.strip():
+        return tok.strip()
+    return os.environ.get("HF_TOKEN", "").strip()
+
+
+def has_hf_token() -> bool:
+    return bool(load_hf_token())
+
+
+def save_hf_token(token: str) -> None:
+    """Persist or clear the optional HuggingFace token in settings.json."""
+    cur = _load_settings()
+    clean = (token or "").strip()
+    if clean:
+        cur["hf_token"] = clean
+    else:
+        cur.pop("hf_token", None)
+    _write_settings(cur)
+
+
+def _prepare_hf_env(cache_dir: str, hf_token: str = "", writable_home_dir: str = "") -> None:
+    """
+    Point HuggingFace Hub & hf_xet at a writable directory and export HF_TOKEN
+    when configured, preventing permission errors on ~/.cache/huggingface/xet.
+    """
+    hf_home = os.path.join(writable_home_dir or cache_dir, ".hf_home")
+    xet_dir = os.path.join(hf_home, "xet")
+    try:
+        os.makedirs(xet_dir, exist_ok=True)
+    except OSError:
+        pass
+    os.environ["HF_HOME"] = hf_home
+    os.environ["HF_HUB_CACHE"] = cache_dir
+    os.environ["HF_XET_CACHE"] = xet_dir
+    os.environ["XDG_CACHE_HOME"] = hf_home
+    token = (hf_token or load_hf_token()).strip()
+    if token:
+        os.environ["HF_TOKEN"] = token
+        os.environ["HUGGING_FACE_HUB_TOKEN"] = token
+
+
 def save_preferences(mode: str | None = None, model: str | None = None) -> dict:
     """Persist automatic subtitle mode and model choices to settings.json."""
     cur = _load_settings()
@@ -196,12 +362,7 @@ def save_preferences(mode: str | None = None, model: str | None = None) -> dict:
         cur["auto_subtitles_model"] = model
     elif cur.get("auto_subtitles_model") not in SUPPORTED_MODELS:
         cur["auto_subtitles_model"] = DEFAULT_MODEL
-    path = settings_path()
-    os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
-    tinydvd_archive.write_file_atomically(
-        path,
-        json.dumps(cur, indent=2, ensure_ascii=False).encode("utf-8"),
-    )
+    _write_settings(cur)
     return {
         "mode": cur["auto_subtitles_mode"],
         "model": cur["auto_subtitles_model"],
@@ -255,6 +416,8 @@ def resolve_model_load_args(model_name: str) -> tuple[str, dict]:
     """
     env_dir = os.environ.get("TINYDVD_WHISPER_DIR", "").strip()
     if env_dir:
+        if _has_cached_model(env_dir, model_name):
+            return model_name, {"download_root": env_dir, "local_files_only": True}
         os.makedirs(env_dir, exist_ok=True)
         return model_name, {"download_root": env_dir}
 
@@ -270,16 +433,21 @@ def resolve_model_load_args(model_name: str) -> tuple[str, dict]:
     return model_name, {"download_root": user_dir}
 
 
-def download_model(model_name: str = DEFAULT_MODEL, target_dir: str | None = None) -> None:
+def download_model(
+    model_name: str = DEFAULT_MODEL,
+    target_dir: str | None = None,
+    hf_token: str = "",
+) -> None:
     """Download a faster-whisper model into target_dir (used by ./install)."""
     if model_name not in SUPPORTED_MODELS:
         raise ValueError(f"Unsupported model '{model_name}' (choose from {', '.join(SUPPORTED_MODELS)})")
     if not is_available():
         raise RuntimeError("faster-whisper is not installed in this Python environment.")
-    from faster_whisper import WhisperModel
-
     dest = target_dir or installed_models_dir()
     os.makedirs(dest, exist_ok=True)
+    _prepare_hf_env(dest, hf_token=hf_token, writable_home_dir=dest)
+    from faster_whisper import WhisperModel
+
     WhisperModel(model_name, device="cpu", compute_type="int8", download_root=dest)
 
 
@@ -295,9 +463,9 @@ def format_vtt_timestamp(seconds: float) -> str:
     return f"{h:02d}:{m:02d}:{s:02d}.{ms:03d}"
 
 
-def segments_to_vtt(segments) -> bytes:
+def segments_to_vtt(segments, max_duration: float = MAX_CUE_DURATION_SEC) -> bytes:
     """Convert (start, end, text) items or faster-whisper segments to UTF-8 WebVTT."""
-    lines = ["WEBVTT", ""]
+    cues: list[tuple[float, float, str]] = []
     for seg in segments:
         if hasattr(seg, "start") and hasattr(seg, "end") and hasattr(seg, "text"):
             start, end, text = float(seg.start), float(seg.end), str(seg.text or "")
@@ -307,8 +475,16 @@ def segments_to_vtt(segments) -> bytes:
         if not cleaned:
             continue
         cleaned = cleaned.replace("-->", "--\u200b>")
+        cues.append((start, end, cleaned))
+
+    lines = ["WEBVTT", ""]
+    for i, (start, end, cleaned) in enumerate(cues):
         if end < start:
             end = start + 0.1
+        if max_duration > 0 and (end - start) > max_duration:
+            end = start + max_duration
+        if i + 1 < len(cues) and cues[i + 1][0] > start and end > cues[i + 1][0]:
+            end = cues[i + 1][0]
         lines.append(f"{format_vtt_timestamp(start)} --> {format_vtt_timestamp(end)}")
         lines.append(cleaned)
         lines.append("")
@@ -413,6 +589,22 @@ def _extract_audio_wav(
     return float(data_bytes) / 32000.0
 
 
+def _load_wav_float32(wav_path: str):
+    """Read a 16 kHz mono 16-bit PCM WAV into a float32 numpy array in [-1, 1)."""
+    import numpy as np
+
+    with wave.open(wav_path, "rb") as wf:
+        if wf.getnchannels() != 1 or wf.getsampwidth() != 2 or wf.getframerate() != 16000:
+            raise RuntimeError(
+                f"Unexpected WAV format in {wav_path}: "
+                f"{wf.getnchannels()}ch {wf.getsampwidth() * 8}-bit {wf.getframerate()}Hz"
+            )
+        raw = wf.readframes(wf.getnframes())
+    if not raw:
+        return np.zeros(0, dtype=np.float32)
+    return np.frombuffer(raw, dtype="<i2").astype(np.float32) / 32768.0
+
+
 def generate_subtitles(
     package: str,
     mode: str = DEFAULT_MODE,
@@ -424,6 +616,7 @@ def generate_subtitles(
     cancel_check: Callable[[], bool] | None = None,
     transcribe_fn: Callable[[str, str, str], tuple] | None = None,
     save_prefs: bool = True,
+    hf_token: str = "",
 ) -> dict:
     """
     Generate automatic WebVTT subtitles for every title VTS in package and
@@ -467,13 +660,19 @@ def generate_subtitles(
             )
         emit_progress(2, f"Loading Whisper {model_name} model...")
         emit_log(f"[subtitles] Loading Whisper model '{model_name}'...")
+        m_arg, m_kwargs = resolve_model_load_args(model_name)
+        dl_root = str(m_kwargs.get("download_root") or user_models_dir())
+        writable_home = user_models_dir() if m_kwargs.get("local_files_only") else dl_root
+        _prepare_hf_env(dl_root, hf_token=hf_token, writable_home_dir=writable_home)
         from faster_whisper import WhisperModel
 
-        m_arg, m_kwargs = resolve_model_load_args(model_name)
         model = WhisperModel(m_arg, device="cpu", compute_type="int8", **m_kwargs)
 
         def transcribe_fn(wav_path: str, task: str, _base: str):
-            seg_iter, info = model.transcribe(wav_path, task=task, vad_filter=True)
+            audio = _load_wav_float32(wav_path)
+            if audio.size == 0:
+                return iter(()), ""
+            seg_iter, info = model.transcribe(audio, task=task, vad_filter=True)
             detected = getattr(info, "language", "") or ""
             return ((float(s.start), float(s.end), str(s.text or "")) for s in seg_iter), detected
 
@@ -648,11 +847,13 @@ def main(argv: list[str] | None = None) -> int:
                         help="Pre-download a Whisper model and exit (for installer setup)")
     parser.add_argument("--model-dir", default="",
                         help="Target cache directory for --download-model")
+    parser.add_argument("--hf-token", default="",
+                        help="Optional HuggingFace API token for faster model downloads")
 
     args = parser.parse_args(argv)
 
     if args.download_model:
-        download_model(args.download_model, args.model_dir or None)
+        download_model(args.download_model, args.model_dir or None, hf_token=args.hf_token)
         print(f"Downloaded Whisper model '{args.download_model}'", flush=True)
         return 0
 
@@ -674,6 +875,7 @@ def main(argv: list[str] | None = None) -> int:
             replace_id=args.replace_id,
             progress_cb=on_progress,
             log_cb=on_log,
+            hf_token=args.hf_token,
         )
     except Exception as exc:
         print(f"Error: {exc}", file=sys.stderr, flush=True)

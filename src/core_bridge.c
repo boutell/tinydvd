@@ -525,6 +525,7 @@ static int dispatch_vm_action(dvd_vm_bridge_t *vm, const char *action, int x, in
         { "menu",         dvd_vm_bridge_menu },
         { "prev_chapter", dvd_vm_bridge_prev_chapter },
         { "next_chapter", dvd_vm_bridge_next_chapter },
+        { "skip",         dvd_vm_bridge_skip },
         { "cycle_subs",   dvd_vm_bridge_cycle_subtitles },
         { "cycle_audio",  dvd_vm_bridge_cycle_audio },
     };

@@ -692,6 +692,7 @@ class TinyDVDRequestHandler(BaseHTTPRequestHandler):
                 "/api/import/cancel": self._post_import_cancel,
                 "/api/subtitles/start": self._post_subtitle_start,
                 "/api/subtitles/cancel": self._post_subtitle_cancel,
+                "/api/subtitles/settings": self._post_subtitle_settings,
             }.get(path)
             if handler:
                 handler(app, self._json_body(body))
@@ -748,6 +749,7 @@ class TinyDVDRequestHandler(BaseHTTPRequestHandler):
             "is_directory": is_dir,
             "import_enabled": app.allow_import,
             "subtitles_available": tinydvd_subtitles.is_available(),
+            "hf_token_configured": tinydvd_subtitles.has_hf_token(),
             "subtitle_models": list(tinydvd_subtitles.SUPPORTED_MODELS),
             "subtitle_prefs": tinydvd_subtitles.load_preferences(),
             "items": [it.to_api_dict() for it in items],
@@ -781,8 +783,6 @@ class TinyDVDRequestHandler(BaseHTTPRequestHandler):
             title=title,
             skip_enrichment=bool(body.get("skip_enrichment")),
             replace=replace,
-            auto_subtitles=str(body.get("auto_subtitles") or ""),
-            whisper_model=str(body.get("whisper_model") or ""),
         )
         if ok:
             self._send_json(200, "OK", {"status": "started"})
@@ -828,6 +828,16 @@ class TinyDVDRequestHandler(BaseHTTPRequestHandler):
             return
         app.library.cancel_subtitles()
         self._send_json(200, "OK", {"status": "cancelling"})
+
+    def _post_subtitle_settings(self, app: "TinyDVDWebServer", body: dict) -> None:
+        if not app.allow_import:
+            self._send_json(403, "Forbidden", {"status": "error", "error": "Web import is turned off on this server"})
+            return
+        tinydvd_subtitles.save_hf_token(str(body.get("hf_token") or ""))
+        self._send_json(200, "OK", {
+            "status": "ok",
+            "hf_token_configured": tinydvd_subtitles.has_hf_token(),
+        })
 
     def _post_play(self, app: "TinyDVDWebServer", body: dict) -> None:
         disc_id = sanitize_id(str(body.get("disc") or ""))

@@ -31,7 +31,6 @@ import tinydvd_archive  # noqa: E402
 import tinydvd_captions  # noqa: E402
 import tinydvd_metadata  # noqa: E402
 import tinydvd_mp4  # noqa: E402
-import tinydvd_subtitles  # noqa: E402
 
 SECTOR_SIZE = 2048
 MVOB_MAGIC = 0x4D564F42  # "MVOB" in little-endian uint32
@@ -1598,12 +1597,6 @@ def main():
                         help="Your TMDb API key (or set TMDB_API_KEY)")
     parser.add_argument("--omdb-key", default=os.environ.get("OMDB_API_KEY", ""),
                         help="Your OMDb API key (or set OMDB_API_KEY)")
-    parser.add_argument("--auto-subtitles", choices=tinydvd_subtitles.SUPPORTED_MODES, default=None,
-                        help="Also generate automatic WebVTT subtitles with faster-whisper "
-                             "('source' or 'english')")
-    parser.add_argument("--whisper-model", choices=tinydvd_subtitles.SUPPORTED_MODELS,
-                        default=tinydvd_subtitles.DEFAULT_MODEL,
-                        help=f"Whisper model for --auto-subtitles (default: {tinydvd_subtitles.DEFAULT_MODEL})")
 
     args = parser.parse_args()
 
@@ -1632,34 +1625,19 @@ def main():
 
     replace = confirm_replace(output_path, is_single_file, args.replace)
 
-    def run_auto_subtitles(pkg_path):
-        if not args.auto_subtitles:
-            return
-        print(f"\n[subtitles] Generating automatic subtitles ({args.auto_subtitles}, model={args.whisper_model})...")
-        tinydvd_subtitles.generate_subtitles(
-            pkg_path,
-            mode=args.auto_subtitles,
-            model_name=args.whisper_model,
-            progress_cb=lambda pct, msg: print(f"[progress] {pct}% | {msg}", flush=True),
-            log_cb=lambda msg: print(msg, flush=True),
-        )
-
     if is_single_file:
         parent_dir = os.path.dirname(output_path) or "."
         os.makedirs(parent_dir, exist_ok=True)
         if is_already_converted_dir(raw_input):
             output_path = build_archive(raw_input, output_path, lookup_meta(raw_input), replace)
-            run_auto_subtitles(output_path)
         else:
             with tempfile.TemporaryDirectory(prefix=".tdvd_stage_", dir=parent_dir) as stage_dir:
                 run_conversion_to_dir(raw_input, stage_dir, args)
                 if args.delete_rip_before_packaging:
                     _delete_temporary_rip(raw_input)
-                run_auto_subtitles(stage_dir)
                 output_path = build_archive(stage_dir, output_path, lookup_meta(stage_dir), replace)
     else:
         run_conversion_to_dir(raw_input, output_path, args)
-        run_auto_subtitles(output_path)
         meta = lookup_meta(output_path)
         if meta and not args.skip_enrichment:
             tinydvd_metadata.write_metadata(output_path, meta)
