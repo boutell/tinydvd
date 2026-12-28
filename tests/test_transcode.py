@@ -252,7 +252,8 @@ def test_audio_streams():
     """Audio tracks follow the DVD's stream numbers, as the IFO declares them."""
     with tempfile.TemporaryDirectory() as d:
         ifo = os.path.join(d, "VTS_01_0.IFO")
-        data = bytearray(0x300)
+        data = bytearray(SECTOR_SIZE)
+        data[:12] = b"DVDVIDEO-VTS"
         # Title: 3 streams, AC-3, MPEG-1, LPCM; menu: 1 stream, AC-3
         struct.pack_into(">H", data, 0x202, 3)
         data[0x204] = 0 << 5

@@ -193,8 +193,247 @@ def sweep_stale_work(directory: str, now: float | None = None) -> int:
 # dvdbackup --progress: "Copying Title, part 2/4: 40% done (400/1024 MiB)",
 # rewritten in place with carriage returns (which read as line breaks here)
 DVDBACKUP_PROGRESS_RE = re.compile(r"(Copying .*?\d+% done \(\d+/\d+ MiB\))")
+DVDBACKUP_ERR_READ_RE = re.compile(r"^Error reading\s+(\S+)\s+at block\s+(\d+)")
+DVDBACKUP_PAD_MULTI_RE = re.compile(r"^padding\s+(\d+)\s+blocks\b")
+DVDBACKUP_PAD_SINGLE_RE = re.compile(r"^padding single block\b")
+DVDBACKUP_TITLE_FAIL_RE = re.compile(r"^Mirror of [Tt]itle set\s+(\d+)\s+failed\b")
+DVDBACKUP_IFO_FAIL_RE = re.compile(r"^(?:Error reading|Failed opening)\s+IFO for title set\s+(\d+)\b")
 CONVERT_PROGRESS_RE = re.compile(r"^\[progress\]\s+(?:(\d+)%|-)\s*\|\s*(.+)$")
 FFMPEG_STATS_RE = re.compile(r"^frame=\s*\d+\s+fps=")
+
+DVD_SECTOR_SIZE = 2048
+
+
+@dataclass
+class DvdBackupReport:
+    """Tracks read errors, zero-padded sectors, failed title sets, and IFO rescues."""
+    padded_blocks_by_file: dict[str, int] = field(default_factory=dict)
+    read_errors_by_file: dict[str, int] = field(default_factory=dict)
+    failed_title_sets: list[int] = field(default_factory=list)
+    rescued_ifos: list[str] = field(default_factory=list)
+    last_error_file: str = ""
+
+    def record_line(self, line: str) -> None:
+        s = (line or "").strip()
+        if not s:
+            return
+        m = DVDBACKUP_ERR_READ_RE.match(s)
+        if m:
+            fname = os.path.basename(m.group(1))
+            self.last_error_file = fname
+            self.read_errors_by_file[fname] = self.read_errors_by_file.get(fname, 0) + 1
+            return
+        m = DVDBACKUP_PAD_MULTI_RE.match(s)
+        if m:
+            blocks = int(m.group(1))
+            key = self.last_error_file or "DVD"
+            self.padded_blocks_by_file[key] = self.padded_blocks_by_file.get(key, 0) + blocks
+            return
+        if DVDBACKUP_PAD_SINGLE_RE.match(s):
+            key = self.last_error_file or "DVD"
+            self.padded_blocks_by_file[key] = self.padded_blocks_by_file.get(key, 0) + 1
+            return
+        m = DVDBACKUP_TITLE_FAIL_RE.match(s) or DVDBACKUP_IFO_FAIL_RE.match(s)
+        if m:
+            vts = int(m.group(1))
+            if vts not in self.failed_title_sets:
+                self.failed_title_sets.append(vts)
+
+    def total_padded_blocks(self) -> int:
+        return sum(self.padded_blocks_by_file.values())
+
+    def has_warnings(self) -> bool:
+        return bool(
+            self.padded_blocks_by_file
+            or self.failed_title_sets
+            or self.rescued_ifos
+        )
+
+    def warning_lines(self) -> list[str]:
+        lines: list[str] = []
+        for fname in sorted(self.padded_blocks_by_file):
+            blocks = self.padded_blocks_by_file[fname]
+            plural = "s" if blocks != 1 else ""
+            lines.append(
+                f"{fname}: {blocks} unreadable sector{plural} ({format_size(blocks * DVD_SECTOR_SIZE)}) skipped"
+            )
+        for vts in self.failed_title_sets:
+            if vts == 0:
+                lines.append("Disc menu/VMG (VIDEO_TS) had read errors")
+            else:
+                lines.append(f"Title set {vts} (VTS_{vts:02d}) could not be ripped and was skipped")
+        for ifo in self.rescued_ifos:
+            lines.append(f"{ifo} repaired from BUP backup")
+        return lines
+
+    def short_summary(self, extra_warnings: list[str] | None = None) -> str:
+        parts: list[str] = []
+        if self.failed_title_sets:
+            skipped_ts = [str(v) for v in self.failed_title_sets if v > 0]
+            if skipped_ts:
+                noun = "title set" if len(skipped_ts) == 1 else "title sets"
+                parts.append(f"skipped {noun} {', '.join(skipped_ts)}")
+            if 0 in self.failed_title_sets:
+                parts.append("disc menu had read errors")
+        total = self.total_padded_blocks()
+        if total > 0:
+            nfiles = len(self.padded_blocks_by_file)
+            fword = "file" if nfiles == 1 else "files"
+            sword = "sector" if total == 1 else "sectors"
+            parts.append(
+                f"{total} {sword} ({format_size(total * DVD_SECTOR_SIZE)}) skipped on {nfiles} {fword}"
+            )
+        if self.rescued_ifos:
+            nifo = len(self.rescued_ifos)
+            iword = "IFO" if nifo == 1 else "IFOs"
+            parts.append(f"{nifo} {iword} repaired from backup")
+        if extra_warnings and not parts:
+            parts.append(extra_warnings[0])
+        elif extra_warnings:
+            n = len(extra_warnings)
+            parts.append(f"{n} conversion warning{'s' if n != 1 else ''}")
+        if not parts:
+            return ""
+        summary = "Disc had read errors: " + "; ".join(parts) + "."
+        if len(summary) > 220:
+            summary = summary[:217] + "..."
+        return summary
+
+
+def _expected_ifo_magic(filename: str) -> bytes:
+    return b"DVDVIDEO-VMG" if os.path.basename(filename).upper().startswith("VIDEO_TS.") else b"DVDVIDEO-VTS"
+
+
+def _is_valid_ifo_file(path: str, expected_magic: bytes) -> bool:
+    try:
+        with open(path, "rb") as f:
+            data = f.read(DVD_SECTOR_SIZE)
+    except OSError:
+        return False
+    return len(data) >= DVD_SECTOR_SIZE and data[:12] == expected_magic
+
+
+def _find_case_insensitive_file(directory: str, target_name: str) -> str:
+    if not directory or not os.path.isdir(directory):
+        return ""
+    want = target_name.lower()
+    try:
+        for entry in os.listdir(directory):
+            if entry.lower() == want:
+                full = os.path.join(directory, entry)
+                if os.path.isfile(full):
+                    return full
+    except OSError:
+        pass
+    return ""
+
+
+def _vmg_title_set_count(video_ts_dir: str) -> int:
+    for name in ("VIDEO_TS.IFO", "VIDEO_TS.BUP"):
+        path = _find_case_insensitive_file(video_ts_dir, name)
+        if not path:
+            continue
+        try:
+            with open(path, "rb") as f:
+                data = f.read(DVD_SECTOR_SIZE)
+        except OSError:
+            continue
+        if len(data) >= DVD_SECTOR_SIZE and data[:12] == b"DVDVIDEO-VMG":
+            count = struct.unpack(">H", data[0x3E:0x40])[0]
+            if 0 <= count <= 99:
+                return count
+    return 0
+
+
+def _rescue_ifos_from_mount(mount_point: str, video_ts_dir: str, report: DvdBackupReport) -> list[str]:
+    if not mount_point or not os.path.isdir(mount_point):
+        return []
+    src_dir = os.path.join(mount_point, "VIDEO_TS")
+    if not os.path.isdir(src_dir):
+        src_dir = mount_point
+    os.makedirs(video_ts_dir, exist_ok=True)
+    rescued: list[str] = []
+    try:
+        entries = sorted(os.listdir(src_dir))
+    except OSError:
+        return []
+    for name in entries:
+        upper = name.upper()
+        if upper != "VIDEO_TS.BUP" and not re.fullmatch(r"VTS_\d{2}_0\.BUP", upper):
+            continue
+        ifo_name = upper[:-4] + ".IFO"
+        magic = _expected_ifo_magic(ifo_name)
+        dst_ifo = os.path.join(video_ts_dir, ifo_name)
+        dst_bup = os.path.join(video_ts_dir, upper)
+        if _is_valid_ifo_file(dst_ifo, magic):
+            continue
+        src_bup = os.path.join(src_dir, name)
+        if not _is_valid_ifo_file(src_bup, magic):
+            continue
+        try:
+            with open(src_bup, "rb") as fin:
+                data = fin.read()
+            if len(data) < DVD_SECTOR_SIZE or data[:12] != magic:
+                continue
+            with open(dst_ifo, "wb") as fout:
+                fout.write(data)
+            if not _is_valid_ifo_file(dst_bup, magic):
+                with open(dst_bup, "wb") as fout:
+                    fout.write(data)
+        except OSError:
+            continue
+        if ifo_name not in report.rescued_ifos:
+            report.rescued_ifos.append(ifo_name)
+        rescued.append(ifo_name)
+    return rescued
+
+
+def _cleanup_bad_vts_ifo(video_ts_dir: str, vts: int) -> None:
+    magic = b"DVDVIDEO-VTS"
+    for ext in ("IFO", "BUP"):
+        name = f"VTS_{vts:02d}_0.{ext}"
+        path = _find_case_insensitive_file(video_ts_dir, name)
+        if path and not _is_valid_ifo_file(path, magic):
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+
+
+def _vts_already_ripped(video_ts_dir: str, vts: int) -> bool:
+    ifo_path = _find_case_insensitive_file(video_ts_dir, f"VTS_{vts:02d}_0.IFO")
+    if not ifo_path or not _is_valid_ifo_file(ifo_path, b"DVDVIDEO-VTS"):
+        return False
+    prefix = f"vts_{vts:02d}_"
+    try:
+        for entry in os.listdir(video_ts_dir):
+            low = entry.lower()
+            if low.startswith(prefix) and low.endswith(".vob"):
+                if os.path.getsize(os.path.join(video_ts_dir, entry)) > 0:
+                    return True
+    except OSError:
+        pass
+    return False
+
+
+def _has_viable_rip(video_ts_dir: str) -> bool:
+    if not os.path.isdir(video_ts_dir):
+        return False
+    has_vmg = any(
+        _is_valid_ifo_file(_find_case_insensitive_file(video_ts_dir, name), b"DVDVIDEO-VMG")
+        for name in ("VIDEO_TS.IFO", "VIDEO_TS.BUP")
+        if _find_case_insensitive_file(video_ts_dir, name)
+    )
+    if not has_vmg:
+        return False
+    try:
+        for entry in os.listdir(video_ts_dir):
+            if entry.lower().endswith(".vob"):
+                if os.path.getsize(os.path.join(video_ts_dir, entry)) > 0:
+                    return True
+    except OSError:
+        pass
+    return False
 
 
 def parse_convert_progress(line: str) -> tuple[int, str] | None:
@@ -872,6 +1111,7 @@ class TinyDVDLibrary:
         self.imp_stage_msg: str = ""
         self.imp_progress_pct: int = -1
         self.imp_error_msg: str = ""
+        self.imp_warning_msg: str = ""
         self.imp_result_disc_id: str = ""
         self.imp_result_disc_path: str = ""
         self.imp_result_title: str = ""
@@ -1285,6 +1525,7 @@ class TinyDVDLibrary:
                 "stage_msg": self.imp_stage_msg,
                 "progress_pct": self.imp_progress_pct,
                 "error_msg": self.imp_error_msg,
+                "warning_msg": self.imp_warning_msg,
                 "result_disc_id": self.imp_result_disc_id,
                 "result_disc_path": self.imp_result_disc_path,
                 "result_title": self.imp_result_title,
@@ -1567,6 +1808,7 @@ class TinyDVDLibrary:
             self.imp_stage_msg = "Starting import..."
             self.imp_progress_pct = -1
             self.imp_error_msg = ""
+            self.imp_warning_msg = ""
             self.imp_result_disc_id = ""
             self.imp_result_disc_path = ""
             self.imp_result_title = ""
@@ -1667,6 +1909,107 @@ class TinyDVDLibrary:
         self._notify_import_change()
         return final_archive
 
+    def _run_dvdbackup_with_recovery(
+        self,
+        dvdbackup_bin: str,
+        src: str,
+        rip_tmp_dir: str,
+        stem: str,
+        on_rip_line,
+        report: DvdBackupReport,
+    ) -> str:
+        stdbuf = shutil.which("stdbuf")
+        prefix = [stdbuf, "-o0"] if stdbuf else []
+        cmd = prefix + [dvdbackup_bin, "-M", "-p", "-i", src, "-o", rip_tmp_dir]
+        rc = self._run_import_step(cmd, on_rip_line)
+
+        def existing_rip_dir() -> str:
+            try:
+                subdirs = [
+                    os.path.join(rip_tmp_dir, d)
+                    for d in sorted(os.listdir(rip_tmp_dir))
+                    if os.path.isdir(os.path.join(rip_tmp_dir, d))
+                ]
+            except OSError:
+                subdirs = []
+            return subdirs[0] if subdirs else ""
+
+        mp = mount_point_of(src)
+        if rc == 0:
+            rip_dir = existing_rip_dir() or rip_tmp_dir
+            if mp:
+                vts_dir = os.path.join(rip_dir, "VIDEO_TS")
+                if os.path.isdir(vts_dir):
+                    _rescue_ifos_from_mount(mp, vts_dir, report)
+            return rip_dir
+
+        with self.import_lock:
+            cancelled = self.imp_cancel_requested
+        if cancelled:
+            raise RuntimeError("Import cancelled.")
+
+        rip_dir = existing_rip_dir()
+        if not rip_dir:
+            safe_name = re.sub(r"[^A-Za-z0-9_.-]+", "_", stem or "DVD").strip("._")[:32] or "DVD"
+            rip_dir = os.path.join(rip_tmp_dir, safe_name)
+            os.makedirs(os.path.join(rip_dir, "VIDEO_TS"), exist_ok=True)
+        dvd_name = os.path.basename(rip_dir)
+        video_ts_dir = os.path.join(rip_dir, "VIDEO_TS")
+        os.makedirs(video_ts_dir, exist_ok=True)
+
+        self._append_log(
+            f">>> dvdbackup -M exited with status {rc}; attempting partial disc recovery..."
+        )
+        self._notify_import_change()
+
+        if mp:
+            _rescue_ifos_from_mount(mp, video_ts_dir, report)
+
+        num_vts = _vmg_title_set_count(video_ts_dir)
+        if num_vts == 0:
+            self._append_log(">>> Recovering disc menu/VMG (title set 0)...")
+            self._notify_import_change()
+            cmd_vmg = prefix + [dvdbackup_bin, "-T", "0", "-p", "-n", dvd_name, "-i", src, "-o", rip_tmp_dir]
+            rc_vmg = self._run_import_step(cmd_vmg, on_rip_line)
+            if rc_vmg != 0 and 0 not in report.failed_title_sets:
+                report.failed_title_sets.append(0)
+            num_vts = _vmg_title_set_count(video_ts_dir)
+            if num_vts == 0 and mp:
+                for cand in (os.path.join(mp, "VIDEO_TS"), mp):
+                    num_vts = _vmg_title_set_count(cand)
+                    if num_vts > 0:
+                        break
+
+        if num_vts > 0:
+            for vts in range(1, num_vts + 1):
+                with self.import_lock:
+                    if self.imp_cancel_requested:
+                        raise RuntimeError("Import cancelled.")
+                if vts in report.failed_title_sets:
+                    _cleanup_bad_vts_ifo(video_ts_dir, vts)
+                    continue
+                if _vts_already_ripped(video_ts_dir, vts):
+                    continue
+                self._append_log(f">>> Recovering title set {vts}/{num_vts} individually...")
+                self._notify_import_change()
+                cmd_t = prefix + [
+                    dvdbackup_bin, "-T", str(vts), "-p", "-n", dvd_name, "-i", src, "-o", rip_tmp_dir
+                ]
+                rc_t = self._run_import_step(cmd_t, on_rip_line)
+                if rc_t != 0:
+                    if vts not in report.failed_title_sets:
+                        report.failed_title_sets.append(vts)
+                    _cleanup_bad_vts_ifo(video_ts_dir, vts)
+
+        if not _has_viable_rip(video_ts_dir):
+            raise RuntimeError(
+                f"dvdbackup exited with status {rc} and no playable video could be recovered. "
+                "The disc may be scratched or unreadable."
+            )
+        self._append_log(">>> Partial rip recovered; continuing with available title sets.")
+        self._notify_import_change()
+        return rip_dir
+
     def _import_worker(
         self, src: str, desired_output: str, stem: str, convert_script: str, skip_enrichment: bool,
         replace_output: str = "",
@@ -1674,6 +2017,8 @@ class TinyDVDLibrary:
         rip_tmp_dir = None
         conv_input = src
         final_archive = desired_output
+        rip_report = DvdBackupReport()
+        conv_warnings: list[str] = []
 
         try:
             is_dev = is_device_path(src)
@@ -1726,33 +2071,28 @@ class TinyDVDLibrary:
                         # Into the status line, not the log: there are thousands
                         rip_detail[0] = m.group(1).strip()
                         return
+                    rip_report.record_line(line)
                     self._append_log(line)
                     self._notify_import_change()
 
                 ticker = threading.Thread(target=tick, name="tdvd-rip-progress", daemon=True)
                 ticker.start()
-                cmd = [dvdbackup_bin, "-M", "-p", "-i", src, "-o", rip_tmp_dir]
-                stdbuf = shutil.which("stdbuf")
-                if stdbuf:
-                    cmd = [stdbuf, "-o0"] + cmd  # unbuffered, so progress arrives as it happens
                 try:
-                    rc = self._run_import_step(cmd, on_rip_line)
+                    conv_input = self._run_dvdbackup_with_recovery(
+                        dvdbackup_bin, src, rip_tmp_dir, stem, on_rip_line, rip_report
+                    )
                 finally:
                     rip_done.set()
-                if rc != 0:
-                    raise RuntimeError(f"dvdbackup exited with status {rc}.")
 
-                # Locate ripped directory
-                subdirs = [
-                    os.path.join(rip_tmp_dir, d)
-                    for d in os.listdir(rip_tmp_dir)
-                    if os.path.isdir(os.path.join(rip_tmp_dir, d))
-                ]
-                conv_input = subdirs[0] if subdirs else rip_tmp_dir
+                if rip_report.has_warnings():
+                    for wline in rip_report.warning_lines():
+                        self._append_log(f">>> Warning: {wline}")
+                    self._notify_import_change()
+
                 # No title yet (the disc's label couldn't be read up front):
                 # dvdbackup names its folder after the disc's title
                 ripped_name = os.path.basename(conv_input)
-                if stem == "DVD" and subdirs and not _is_generic_label(ripped_name):
+                if conv_input != rip_tmp_dir and stem == "DVD" and not _is_generic_label(ripped_name):
                     stem = _clean_output_stem(_clean_disc_label(ripped_name)) or stem
                     desired_output = os.path.join(os.path.dirname(desired_output), f"{stem}.tdvd")
                     self._append_log(f">>> Disc title: {stem}")
@@ -1778,9 +2118,15 @@ class TinyDVDLibrary:
             if replace_output and replace_output == desired_output:
                 cmd.append("--replace")
                 self._append_log(f">>> Replacing {os.path.basename(desired_output)}, as confirmed")
+            for wline in rip_report.warning_lines():
+                cmd += ["--rip-warning", wline]
 
             def on_convert_line(s: str) -> None:
                 nonlocal final_archive
+                if s.startswith("[recovery] "):
+                    conv_warnings.append(s[len("[recovery] "):].strip())
+                elif s.startswith("[warning] ") and not s.startswith("[warning] Metadata lookup failed:"):
+                    conv_warnings.append(s[len("[warning] "):].strip())
                 out_path = self._handle_convert_line(s)
                 if out_path:
                     final_archive = out_path
@@ -1793,11 +2139,19 @@ class TinyDVDLibrary:
             res_id = disc_id_for_path(final_archive)
             matched = self.find_by_id(res_id)
             res_title = matched.title if matched else stem
+            warn_summary = (
+                rip_report.short_summary(conv_warnings)
+                if (rip_report.has_warnings() or conv_warnings)
+                else ""
+            )
 
             with self.import_lock:
                 self.imp_state = IMPORT_DONE
                 self.imp_active = False
-                self.imp_stage_msg = "Import complete!"
+                self.imp_warning_msg = warn_summary
+                self.imp_stage_msg = (
+                    "Import complete (with warnings)" if warn_summary else "Import complete!"
+                )
                 self.imp_progress_pct = 100
                 self.imp_result_disc_id = res_id
                 self.imp_result_disc_path = final_archive

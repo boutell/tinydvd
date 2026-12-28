@@ -206,7 +206,8 @@ add_test(NAME transcoder COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests
 add_test(NAME av_sync COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/test_av_sync.py)
 add_test(NAME captions COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/test_captions.py)
 add_test(NAME auto_subtitles COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/test_subtitles.py)
-set_tests_properties(mvob_parser spu_compositor dvd_vm mpv_playback web_server archive_helpers transcoder av_sync captions auto_subtitles
+add_test(NAME damaged_disc COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/test_damaged_disc.py)
+set_tests_properties(mvob_parser spu_compositor dvd_vm mpv_playback web_server archive_helpers transcoder av_sync captions auto_subtitles damaged_disc
                      PROPERTIES TIMEOUT 300)
 
 # Installing is done by ./install, which also sets up the Python runtime and

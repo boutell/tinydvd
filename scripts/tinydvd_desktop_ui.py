@@ -616,6 +616,7 @@ class TinyDVDDesktopUI:
                 "stage_msg": self.lib.imp_stage_msg,
                 "progress_pct": self.lib.imp_progress_pct,
                 "error_msg": self.lib.imp_error_msg,
+                "warning_msg": self.lib.imp_warning_msg,
                 "result_disc_id": self.lib.imp_result_disc_id,
                 "result_disc_path": self.lib.imp_result_disc_path,
                 "result_title": self.lib.imp_result_title,
@@ -2130,6 +2131,7 @@ class TinyDVDDesktopUI:
         stage_msg = imp["stage_msg"]
         progress_pct = imp["progress_pct"]
         err_msg = imp["error_msg"]
+        warn_msg = imp.get("warning_msg", "")
         log_concat = "\n".join(imp["logs"])
 
         ix = b.x + 24.0
@@ -2216,6 +2218,7 @@ class TinyDVDDesktopUI:
                 progress_pct=progress_pct,
                 display_err=display_err,
                 err_lines=2 if conflict else 1,
+                warn_msg=warn_msg,
                 log_concat=log_concat,
                 log_scroll=self.log_scroll_offset,
                 copy_btn=self.r_modal_copy_log,
@@ -2268,6 +2271,7 @@ class TinyDVDDesktopUI:
         log_scroll: float,
         copy_btn: Rect,
         copied: bool,
+        warn_msg: str = "",
     ) -> None:
         if pbox_h <= 40.0:
             return
@@ -2276,9 +2280,14 @@ class TinyDVDDesktopUI:
             0.043, 0.047, 0.063, 1.0, 1.0, 1.0, 1.0, 1.0, 0.12
         )
         prog_cy = copy_btn.y + copy_btn.h * 0.5 if copy_btn.h > 0.0 else cur_y + 18.0
+        header_color = (
+            (1.0, 0.30, 0.30, 1.0)
+            if is_err
+            else ((1.0, 0.85, 0.42, 1.0) if warn_msg else (0.40, 0.99, 0.95, 1.0))
+        )
         self._draw_text(
             s_text, ix + 12.0, prog_cy, iw - 180.0, 1, 13.5, True, False,
-            (1.0, 0.30, 0.30, 1.0) if is_err else (0.40, 0.99, 0.95, 1.0),
+            header_color,
             ALIGN_LEFT, vcenter=True,
         )
         copy_lbl = "Copied!" if copied else "Copy Log"
@@ -2315,6 +2324,16 @@ class TinyDVDDesktopUI:
                 (1.0, 0.45, 0.45, 1.0), ALIGN_LEFT,
             )
             log_y += 22.0 + 15.0 * err_lines
+        elif (not is_err) and warn_msg:
+            self.core.lib.tdvd_canvas_rounded_rect(
+                self.ctx, ix + 12.0, log_y, iw - 24.0, 16.0 + 15.0 * 2, 5.0, 0,
+                1.0, 0.77, 0.0, 0.14, 0.0, 0.0, 0.0, 0.0, 0.0
+            )
+            self._draw_text(
+                warn_msg, ix + 20.0, log_y + 7.0, iw - 40.0, 2, 12.0, False, False,
+                (1.0, 0.91, 0.66, 1.0), ALIGN_LEFT,
+            )
+            log_y += 22.0 + 15.0 * 2
         log_h = cur_y + pbox_h - 10.0 - log_y
         if log_h > 24.0:
             self.core.lib.tdvd_canvas_draw_log_block(

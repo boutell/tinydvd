@@ -332,6 +332,37 @@ def find_dvd_files(input_dir, pattern):
     return []
 
 
+def _expected_ifo_magic(filename):
+    return b"DVDVIDEO-VMG" if os.path.basename(filename).upper().startswith("VIDEO_TS.") else b"DVDVIDEO-VTS"
+
+
+def _is_valid_ifo_bytes(data, expected_magic):
+    return len(data) >= SECTOR_SIZE and data[:12] == expected_magic
+
+
+def _is_valid_ifo_file(path, expected_magic):
+    try:
+        with open(path, "rb") as f:
+            data = f.read(SECTOR_SIZE)
+    except OSError:
+        return False
+    return _is_valid_ifo_bytes(data, expected_magic)
+
+
+def _find_valid_ifo(input_dir, ifo_name):
+    """
+    Return the path to a valid IFO file, falling back to its paired BUP backup
+    if the IFO is missing or fails the DVD magic/size check.
+    """
+    expected_magic = _expected_ifo_magic(ifo_name)
+    bup_name = os.path.splitext(ifo_name)[0] + ".BUP"
+    for cand_name in (ifo_name, bup_name):
+        for path in find_dvd_files(input_dir, cand_name):
+            if _is_valid_ifo_file(path, expected_magic):
+                return path
+    return None
+
+
 def ifo_video_standard(input_dir, ifo_name, attr_offset):
     """
     Return "ntsc" or "pal" from a video attributes field of an IFO file:
@@ -339,15 +370,17 @@ def ifo_video_standard(input_dir, ifo_name, attr_offset):
     0x200 the title video (VTS_NN_0.IFO). Bits 5-4 of its first byte are the
     video standard, 0 = NTSC (525/60) and 1 = PAL (625/50). None if unreadable.
     """
-    for path in find_dvd_files(input_dir, ifo_name):
-        try:
-            with open(path, "rb") as f:
-                f.seek(attr_offset)
-                b = f.read(1)
-        except OSError:
-            return None
-        if len(b) == 1:
-            return "pal" if ((b[0] >> 4) & 0x03) == 1 else "ntsc"
+    path = _find_valid_ifo(input_dir, ifo_name)
+    if not path:
+        return None
+    try:
+        with open(path, "rb") as f:
+            f.seek(attr_offset)
+            b = f.read(1)
+    except OSError:
+        return None
+    if len(b) == 1:
+        return "pal" if ((b[0] >> 4) & 0x03) == 1 else "ntsc"
     return None
 
 
@@ -365,25 +398,26 @@ def dvd_audio_stream_ids(input_dir, ifo_name, count_offset):
     The player picks audio track N for DVD audio stream N, so the encoded
     tracks must follow this order, not the order streams turn up in the VOB.
     """
-    for path in find_dvd_files(input_dir, ifo_name):
-        try:
-            with open(path, "rb") as f:
-                f.seek(count_offset)
-                raw = f.read(2 + 8 * 8)
-        except OSError:
+    path = _find_valid_ifo(input_dir, ifo_name)
+    if not path:
+        return None
+    try:
+        with open(path, "rb") as f:
+            f.seek(count_offset)
+            raw = f.read(2 + 8 * 8)
+    except OSError:
+        return None
+    if len(raw) < 2:
+        return None
+    count = min(struct.unpack(">H", raw[:2])[0], 8)
+    ids = []
+    for n in range(count):
+        attr = raw[2 + 8 * n:3 + 8 * n]
+        base = AUDIO_STREAM_ID_BASE.get(attr[0] >> 5) if attr else None
+        if base is None:
             return None
-        if len(raw) < 2:
-            return None
-        count = min(struct.unpack(">H", raw[:2])[0], 8)
-        ids = []
-        for n in range(count):
-            attr = raw[2 + 8 * n:3 + 8 * n]
-            base = AUDIO_STREAM_ID_BASE.get(attr[0] >> 5) if attr else None
-            if base is None:
-                return None
-            ids.append(base + n)
-        return ids
-    return None
+        ids.append(base + n)
+    return ids
 
 
 def present_audio_ids(input_spec, fmt=None):
@@ -405,6 +439,41 @@ def present_audio_ids(input_spec, fmt=None):
     return ids
 
 
+def _probe_video_stream(input_spec, fmt="mpeg"):
+    """
+    Return {"width": int, "height": int, "sar": str | None} for the first
+    decodable video stream in input_spec, or None if none can be found.
+    """
+    cmd = ["ffprobe", "-v", "error", "-probesize", "50M", "-analyzeduration", "50M"]
+    if fmt:
+        cmd += ["-f", fmt]
+    cmd += [
+        "-select_streams", "v:0",
+        "-show_entries", "stream=codec_name,width,height,sample_aspect_ratio",
+        "-of", "json", input_spec,
+    ]
+    try:
+        out = subprocess.run(cmd, capture_output=True, text=True, stdin=subprocess.DEVNULL).stdout
+        info = json.loads(out or "{}")
+    except (OSError, ValueError):
+        return None
+    streams = info.get("streams") or []
+    if not streams:
+        return None
+    st = streams[0]
+    try:
+        w = int(st.get("width") or 0)
+        h = int(st.get("height") or 0)
+    except (TypeError, ValueError):
+        return None
+    if w <= 0 or h <= 0:
+        return None
+    raw_sar = str(st.get("sample_aspect_ratio") or "").strip()
+    if raw_sar in ("", "0:1", "N/A"):
+        raw_sar = None
+    return {"width": w, "height": h, "sar": raw_sar}
+
+
 def video_start_offset(vob_path):
     """
     How far a VOB's first video frame comes after the file's start (its
@@ -413,8 +482,11 @@ def video_start_offset(vob_path):
     """
     def start(args):
         try:
-            out = subprocess.run(["ffprobe", "-v", "error", "-f", "mpeg", *args, "-of", "csv=p=0", vob_path],
-                                 capture_output=True, text=True, stdin=subprocess.DEVNULL).stdout.split()
+            out = subprocess.run(
+                ["ffprobe", "-v", "error", "-probesize", "50M", "-analyzeduration", "50M",
+                 "-f", "mpeg", *args, "-of", "csv=p=0", vob_path],
+                capture_output=True, text=True, stdin=subprocess.DEVNULL,
+            ).stdout.split()
             return float(out[0].strip(","))
         except (OSError, ValueError, IndexError):
             return None
@@ -721,6 +793,59 @@ def _run_ffmpeg_with_progress(cmd, on_progress=None, clear_tty=None):
     return rc, err_lines
 
 
+def _make_black_segment_mkv(out_mkv, dur, rate, width, height, sar_expr, audio_count,
+                            crf, preset, tune_args, keyint_params):
+    """
+    Synthesize a black video + silent audio segment matching sibling segments
+    so damaged/videoless VOB_IDs keep the menu or title timeline aligned.
+    """
+    audio_count = max(1, int(audio_count))
+    cmd = [
+        "ffmpeg", "-nostdin", "-y", "-hide_banner", "-loglevel", "error", "-nostats",
+        "-f", "lavfi", "-i", f"color=c=black:s={int(width)}x{int(height)}:r={rate}:d={dur:.6f}",
+    ]
+    maps = ["-map", "0:v:0"]
+    for k in range(audio_count):
+        cmd += ["-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo"]
+        maps += ["-map", f"{k + 1}:a:0"]
+    vf = f"setsar={sar_expr.replace(':', '/')}" if sar_expr else "setsar=1/1"
+    cmd += [
+        *maps,
+        "-vf", vf,
+        "-pix_fmt", "yuv420p",
+        "-c:v", "libx264", "-crf", str(crf), "-preset", preset,
+        "-a53cc", "0",
+        *tune_args,
+        "-x264-params", keyint_params,
+        "-c:a", "pcm_f32le", "-ac", "2", "-ar", "48000",
+        "-t", f"{dur:.6f}",
+        out_mkv,
+    ]
+    res = subprocess.run(cmd, stdin=subprocess.DEVNULL)
+    return res.returncode == 0
+
+
+def _write_segment_vob(seg, out_path, max_bytes=None):
+    chunks = seg.get("chunks") or [(seg["vob_path"], seg["start_byte"], seg["end_byte"])]
+    written = 0
+    with open(out_path, "wb") as fout:
+        for chunk_path, chunk_start, chunk_end in chunks:
+            if max_bytes is not None and written >= max_bytes:
+                break
+            with open(chunk_path, "rb") as fin:
+                fin.seek(chunk_start)
+                remaining = chunk_end - chunk_start
+                if max_bytes is not None:
+                    remaining = min(remaining, max_bytes - written)
+                while remaining > 0:
+                    chunk = fin.read(min(1024 * 1024, remaining))
+                    if not chunk:
+                        break
+                    fout.write(chunk)
+                    remaining -= len(chunk)
+                    written += len(chunk)
+
+
 def _transcode_segmented_vob(segments, output_mkv, crf=18, preset="slow", sar=None, rate="30000/1001",
                              audio_ids=None, tune=None, is_menu=True, label=None, group_bytes=0,
                              progress=None):
@@ -748,10 +873,32 @@ def _transcode_segmented_vob(segments, output_mkv, crf=18, preset="slow", sar=No
     done_dur = 0.0
     captions = []
     fps_value = float(Fraction(rate))
+    fallback_w = 720
+    fallback_h = 480 if fps_value > 27.0 else 576
+    fallback_sar = sar.replace(":", "/") if sar else ("8/9" if fps_value > 27.0 else "16/15")
+    audio_count = len(audio_ids) if audio_ids else 1
     t0 = time.monotonic()
 
     try:
         with tempfile.TemporaryDirectory(prefix="tinydvd_seg_") as tmpdir:
+            # Probe the first segment that has video so any synthetic black
+            # replacement segment matches its sibling resolution and SAR for -c copy.
+            for cand_seg in segments:
+                if cand_seg.get("video_sectors", 1) > 0:
+                    probe_path = os.path.join(tmpdir, "probe.vob")
+                    try:
+                        _write_segment_vob(cand_seg, probe_path, max_bytes=8 * 1024 * 1024)
+                        probed = _probe_video_stream(probe_path, fmt="mpeg")
+                    finally:
+                        if os.path.exists(probe_path):
+                            os.remove(probe_path)
+                    if probed:
+                        fallback_w = probed["width"]
+                        fallback_h = probed["height"]
+                        if not sar and probed["sar"]:
+                            fallback_sar = probed["sar"].replace(":", "/")
+                        break
+
             seg_mkvs = []
             if progress is not None:
                 progress.report(unit_label, group_bytes, 0.0, total_dur, force=True)
@@ -760,18 +907,23 @@ def _transcode_segmented_vob(segments, output_mkv, crf=18, preset="slow", sar=No
                 seg_vob = os.path.join(tmpdir, f"seg_{idx:03d}.vob")
                 seg_mkv = os.path.join(tmpdir, f"seg_{idx:03d}.mkv")
 
-                chunks = seg.get("chunks") or [(seg["vob_path"], seg["start_byte"], seg["end_byte"])]
-                with open(seg_vob, "wb") as fout:
-                    for chunk_path, chunk_start, chunk_end in chunks:
-                        with open(chunk_path, "rb") as fin:
-                            fin.seek(chunk_start)
-                            remaining = chunk_end - chunk_start
-                            while remaining > 0:
-                                chunk = fin.read(min(1024 * 1024, remaining))
-                                if not chunk:
-                                    break
-                                fout.write(chunk)
-                                remaining -= len(chunk)
+                if seg.get("video_sectors", 1) == 0:
+                    if progress is not None:
+                        progress.clear_tty()
+                    print(f"[warning] Segment {idx} (VOB_ID {seg['vob_id']}) has no video sectors (damaged/padded); "
+                          f"substituting black frame ({dur:.2f}s)")
+                    if not _make_black_segment_mkv(
+                        seg_mkv, dur, rate, fallback_w, fallback_h, fallback_sar, audio_count,
+                        crf, preset, tune_args, keyint_params
+                    ):
+                        raise RuntimeError(f"FFmpeg fallback segment failed for segment {idx} (VOB_ID {seg['vob_id']})")
+                    done_dur += dur
+                    if progress is not None:
+                        progress.report(unit_label, group_bytes, done_dur, total_dur)
+                    seg_mkvs.append((seg_mkv, dur))
+                    continue
+
+                _write_segment_vob(seg, seg_vob)
 
                 try:
                     vf = f"{DEINTERLACE_MENU},tpad=stop_mode=clone:stop_duration={dur:.6f},fps={rate},trim=duration={dur:.6f},setpts=PTS-STARTPTS"
@@ -800,6 +952,7 @@ def _transcode_segmented_vob(segments, output_mkv, crf=18, preset="slow", sar=No
                     cmd = [
                         "ffmpeg", "-nostdin", "-y", "-hide_banner", "-loglevel", "error",
                         "-nostats", "-progress", "pipe:1",
+                        "-fflags", "+discardcorrupt", "-err_detect", "ignore_err",
                         "-probesize", "50M", "-analyzeduration", "50M",
                         "-f", "mpeg", "-i", seg_vob,
                         *extra_input,
@@ -825,11 +978,23 @@ def _transcode_segmented_vob(segments, output_mkv, crf=18, preset="slow", sar=No
                         clear_tty=progress.clear_tty if progress is not None else None,
                     )
                     if rc != 0:
-                        raise RuntimeError(f"FFmpeg segment transcode failed for segment {idx} (VOB_ID {seg['vob_id']})")
-                    # The segment's frames start at done_dur in the joined video, and
-                    # anything past its end was trimmed off
-                    captions += [(done_dur + t, data) for t, data in tinydvd_captions.read_captions(seg_vob)
-                                 if -0.5 / fps_value < t < dur]
+                        if progress is not None:
+                            progress.clear_tty()
+                        print(f"[warning] Segment {idx} (VOB_ID {seg['vob_id']}) could not be decoded "
+                              f"(likely damaged sectors); substituting black frame ({dur:.2f}s)")
+                        if not _make_black_segment_mkv(
+                            seg_mkv, dur, rate, fallback_w, fallback_h, fallback_sar, len(wanted),
+                            crf, preset, tune_args, keyint_params
+                        ):
+                            raise RuntimeError(f"FFmpeg segment transcode failed for segment {idx} (VOB_ID {seg['vob_id']})")
+                    else:
+                        # The segment's frames start at done_dur in the joined video, and
+                        # anything past its end was trimmed off
+                        try:
+                            captions += [(done_dur + t, data) for t, data in tinydvd_captions.read_captions(seg_vob)
+                                         if -0.5 / fps_value < t < dur]
+                        except RuntimeError as e:
+                            print(f"[warning] Skipping closed captions for {unit_label} segment {idx}: {e}")
                 finally:
                     if os.path.exists(seg_vob):
                         os.remove(seg_vob)
@@ -948,6 +1113,7 @@ def transcode_video(vob_paths, qpfile_path, output_mkv, keyframe_times=None, crf
 
     cmd = [
         "ffmpeg", "-nostdin", "-y", "-hide_banner", "-loglevel", "error", "-nostats", "-progress", "pipe:1",
+        "-fflags", "+discardcorrupt", "-err_detect", "ignore_err",
         "-probesize", "50M", "-analyzeduration", "50M",
         "-i", input_spec,
         *filler_inputs,
@@ -978,7 +1144,11 @@ def transcode_video(vob_paths, qpfile_path, output_mkv, keyframe_times=None, crf
 
     # Closed captions don't survive ffmpeg's deinterlacer intact, so the
     # encode leaves them out and finish_video puts these back
-    captions = tinydvd_captions.read_captions(input_spec)
+    try:
+        captions = tinydvd_captions.read_captions(input_spec)
+    except RuntimeError as e:
+        print(f"[warning] Skipping closed captions for {unit_label}: {e}")
+        captions = []
     if captions:
         tinydvd_captions.save(captions_path(output_mkv), captions)
 
@@ -1091,13 +1261,32 @@ def emit_mvob_files(vob_paths, vts_id, vobus, output_dir, keep_audio=False):
 
 
 def copy_ifo_and_bup(input_dir, output_dir):
-    """Copy all .IFO and .BUP files matching the original DVD structure."""
+    """
+    Copy all .IFO and .BUP files matching the original DVD structure,
+    repairing any missing or corrupt .IFO from its valid .BUP backup.
+    """
     copied = 0
     for pattern in ("*.IFO", "*.BUP"):
         for fpath in find_dvd_files(input_dir, pattern):
             shutil.copy2(fpath, os.path.join(output_dir, os.path.basename(fpath).upper()))
             copied += 1
+    for fname in sorted(os.listdir(output_dir)):
+        if not fname.upper().endswith(".BUP"):
+            continue
+        bup_path = os.path.join(output_dir, fname)
+        ifo_name = os.path.splitext(fname)[0] + ".IFO"
+        ifo_path = os.path.join(output_dir, ifo_name)
+        magic = _expected_ifo_magic(ifo_name)
+        if not _is_valid_ifo_file(ifo_path, magic) and _is_valid_ifo_file(bup_path, magic):
+            shutil.copy2(bup_path, ifo_path)
+            print(f"[recovery] Repaired {ifo_name} from {fname}")
     print(f"[transcode] Copied {copied} IFO/BUP navigation metadata files.")
+
+
+def _vob_input_spec(vob_paths):
+    if len(vob_paths) == 1:
+        return os.path.abspath(vob_paths[0])
+    return "concat:" + "|".join(os.path.abspath(p) for p in vob_paths)
 
 
 def process_vmgm(input_dir, output_dir, fps=None, crf=18, preset="slow", sar=None, keep_audio=False, progress=None):
@@ -1110,6 +1299,11 @@ def process_vmgm(input_dir, output_dir, fps=None, crf=18, preset="slow", sar=Non
     fps, rate = video_rate(input_dir, "VIDEO_TS.IFO", 0x100, fps)
     vobus, _, segments = scan_vts_vobus(vmgm_vobs, fps, return_segments=True)
     if vobus:
+        if _probe_video_stream(_vob_input_spec(vmgm_vobs), fmt="mpeg") is None:
+            print("[warning] VMGM menu has no decodable video (damaged or empty VOBs); skipping menu")
+            if progress is not None:
+                progress.finish_unit(_vob_bytes(vmgm_vobs))
+            return
         output_mkv = work_path(output_dir, "VIDEO_TS_VIDEO.mp4")
         audio_ids = audio_track_ids(dvd_audio_stream_ids(input_dir, "VIDEO_TS.IFO", 0x102),
                                     present_audio_ids(vmgm_vobs[0]))
@@ -1133,8 +1327,10 @@ def process_vmgm(input_dir, output_dir, fps=None, crf=18, preset="slow", sar=Non
         if progress is not None:
             progress.status("Writing VMGM menu navigation data...")
         emit_mvob_files(vmgm_vobs, 0, vobus, output_dir, keep_audio=keep_audio)
-    elif progress is not None:
-        progress.finish_unit(_vob_bytes(vmgm_vobs))
+    else:
+        print("[warning] VMGM menu has no navigation packs (damaged or empty VOBs); skipping menu")
+        if progress is not None:
+            progress.finish_unit(_vob_bytes(vmgm_vobs))
 
 
 def process_vts(input_dir, output_dir, vts_id, fps=None, crf=18, preset="slow", tune="film", sar=None, keep_audio=False, progress=None):
@@ -1153,31 +1349,38 @@ def process_vts(input_dir, output_dir, vts_id, fps=None, crf=18, preset="slow", 
         menu_fps, menu_rate = video_rate(input_dir, f"VTS_{vts_id:02d}_0.IFO", 0x100, fps)
         menu_vobus, _, menu_segments = scan_vts_vobus(menu_vobs, menu_fps, return_segments=True)
         if menu_vobus:
-            menu_mkv = work_path(output_dir, f"VTS_{vts_id:02d}_0_VIDEO.mp4")
-            menu_audio = audio_track_ids(dvd_audio_stream_ids(input_dir, f"VTS_{vts_id:02d}_0.IFO", 0x102),
-                                         present_audio_ids(menu_vobs[0]))
-            transcode_video(
-                vob_paths=menu_vobs,
-                qpfile_path=None,
-                output_mkv=menu_mkv,
-                crf=crf,
-                preset=preset,
-                sar=sar,
-                segments=menu_segments,
-                is_menu=True,
-                rate=menu_rate,
-                audio_ids=menu_audio,
-                label=f"VTS_{vts_id:02d} menu",
-                progress=progress
-            )
+            if _probe_video_stream(_vob_input_spec(menu_vobs), fmt="mpeg") is None:
+                print(f"[warning] VTS_{vts_id:02d} menu has no decodable video (damaged or empty VOBs); skipping menu")
+                if progress is not None:
+                    progress.finish_unit(_vob_bytes(menu_vobs))
+            else:
+                menu_mkv = work_path(output_dir, f"VTS_{vts_id:02d}_0_VIDEO.mp4")
+                menu_audio = audio_track_ids(dvd_audio_stream_ids(input_dir, f"VTS_{vts_id:02d}_0.IFO", 0x102),
+                                             present_audio_ids(menu_vobs[0]))
+                transcode_video(
+                    vob_paths=menu_vobs,
+                    qpfile_path=None,
+                    output_mkv=menu_mkv,
+                    crf=crf,
+                    preset=preset,
+                    sar=sar,
+                    segments=menu_segments,
+                    is_menu=True,
+                    rate=menu_rate,
+                    audio_ids=menu_audio,
+                    label=f"VTS_{vts_id:02d} menu",
+                    progress=progress
+                )
+                if progress is not None:
+                    progress.status(f"Splitting VTS_{vts_id:02d} menu into MP4 tracks...")
+                finish_video(menu_mkv, output_dir, f"VTS_{vts_id:02d}_0_VIDEO.mp4")
+                if progress is not None:
+                    progress.status(f"Writing VTS_{vts_id:02d} menu navigation data...")
+                emit_mvob_files(menu_vobs, vts_id, menu_vobus, output_dir, keep_audio=keep_audio)
+        else:
+            print(f"[warning] VTS_{vts_id:02d} menu has no navigation packs (damaged or empty VOBs); skipping menu")
             if progress is not None:
-                progress.status(f"Splitting VTS_{vts_id:02d} menu into MP4 tracks...")
-            finish_video(menu_mkv, output_dir, f"VTS_{vts_id:02d}_0_VIDEO.mp4")
-            if progress is not None:
-                progress.status(f"Writing VTS_{vts_id:02d} menu navigation data...")
-            emit_mvob_files(menu_vobs, vts_id, menu_vobus, output_dir, keep_audio=keep_audio)
-        elif progress is not None:
-            progress.finish_unit(_vob_bytes(menu_vobs))
+                progress.finish_unit(_vob_bytes(menu_vobs))
 
     if not vob_files:
         return
@@ -1185,6 +1388,11 @@ def process_vts(input_dir, output_dir, vts_id, fps=None, crf=18, preset="slow", 
     # Scan VOBU keyframes and segments
     title_fps, title_rate = video_rate(input_dir, f"VTS_{vts_id:02d}_0.IFO", 0x200, fps)
     vobus, keyframes, segments = scan_vts_vobus(vob_files, title_fps, return_segments=True)
+    if _probe_video_stream(_vob_input_spec(vob_files), fmt="mpeg") is None:
+        print(f"[warning] VTS_{vts_id:02d} has no decodable video (damaged or empty VOBs); skipping title set")
+        if progress is not None:
+            progress.finish_unit(_vob_bytes(vob_files))
+        return
     if not keyframes:
         keyframes = [0]
 
@@ -1378,7 +1586,7 @@ def _discover_vts_ids(input_path):
     for _root, _dirs, files in os.walk(input_path):
         for f in files:
             f_upper = f.upper()
-            if f_upper.startswith("VTS_") and (f_upper.endswith(".VOB") or f_upper.endswith(".IFO")):
+            if f_upper.startswith("VTS_") and f_upper.endswith((".VOB", ".IFO", ".BUP")):
                 parts = f_upper.split("_")
                 if len(parts) >= 2 and parts[1].isdigit():
                     vts_ids.add(int(parts[1]))
@@ -1422,6 +1630,9 @@ def run_conversion_to_dir(raw_input, target_dir, args):
             for vid in vts_ids:
                 process_vts(input_path, target_dir, vid, args.fps, args.crf, args.preset, args.tune,
                             args.sar, keep_audio=args.keep_mvob_audio, progress=tracker)
+
+        if non_empty and not any(tinydvd_mp4.VIDEO_MEMBER_RE.match(f) for f in os.listdir(target_dir)):
+            raise RuntimeError("No decodable video could be recovered from the disc.")
 
 
 def output_candidates(desired_path, year):
@@ -1584,6 +1795,8 @@ def main():
     parser.add_argument("--keep-mvob-audio", action="store_true", help="Also retain raw audio sectors inside .mvob files")
     parser.add_argument("--delete-rip-before-packaging", action="store_true",
                         help=argparse.SUPPRESS)  # for the importer's own temporary rip only
+    parser.add_argument("--rip-warning", action="append", default=[],
+                        help=argparse.SUPPRESS)  # recorded in metadata.json when a rip had read errors
     parser.add_argument("--disc-mastered", default="", metavar="YYYY-MM-DD",
                         help="When the disc was mastered, if the input doesn't say (it's read from ISO "
                              "images and drives); helps pick the right film among remakes")
@@ -1611,17 +1824,21 @@ def main():
     def lookup_meta(source_dir):
         """Metadata for the archive: looked up online, or the source's own."""
         existing = tinydvd_archive.read_metadata(source_dir)
-        if args.skip_enrichment:
-            return existing
-        print("\n[metadata] Looking up movie details...")
-        mastered = args.disc_mastered or tinydvd_archive.read_volume_info(raw_input).mastered
-        try:
-            return tinydvd_metadata.enrich_movie(
-                source_dir, title_hint_path=output_path, tmdb_key=args.tmdb_key,
-                omdb_key=args.omdb_key, write=False, mastered=mastered)
-        except Exception as e:
-            print(f"[warning] Metadata lookup failed: {e}", file=sys.stderr)
-            return existing
+        meta = existing
+        if not args.skip_enrichment:
+            print("\n[metadata] Looking up movie details...")
+            mastered = args.disc_mastered or tinydvd_archive.read_volume_info(raw_input).mastered
+            try:
+                meta = tinydvd_metadata.enrich_movie(
+                    source_dir, title_hint_path=output_path, tmdb_key=args.tmdb_key,
+                    omdb_key=args.omdb_key, write=False, mastered=mastered)
+            except Exception as e:
+                print(f"[warning] Metadata lookup failed: {e}", file=sys.stderr)
+                meta = existing
+        if args.rip_warning:
+            meta = dict(meta) if meta else {}
+            meta["rip_warnings"] = list(args.rip_warning)
+        return meta
 
     replace = confirm_replace(output_path, is_single_file, args.replace)
 
@@ -1639,7 +1856,7 @@ def main():
     else:
         run_conversion_to_dir(raw_input, output_path, args)
         meta = lookup_meta(output_path)
-        if meta and not args.skip_enrichment:
+        if meta and (not args.skip_enrichment or args.rip_warning):
             tinydvd_metadata.write_metadata(output_path, meta)
 
     print(f"[output] Final archive: {output_path}")

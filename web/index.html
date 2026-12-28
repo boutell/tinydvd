@@ -677,6 +677,11 @@
       margin-bottom: 10px;
       display: none;
     }
+    .import-warning-msg {
+      color: #ffe9a8;
+      background: rgba(255, 196, 0, 0.10);
+      border-color: rgba(255, 196, 0, 0.45);
+    }
     .import-log {
       background: #06070a;
       border: 1px solid rgba(255,255,255,0.08);
@@ -2198,13 +2203,16 @@
         btnCancelImport.style.display = 'none';
         btnPlayImported.style.display = 'none';
         importErrorMsg.style.display = 'none';
+        importErrorMsg.classList.remove('import-warning-msg');
         btnDoneImport.textContent = 'Close';
         btnDoneImport.title = '';
       } else {
         importForm.style.display = isActive ? 'none' : 'block';
         importProgressBox.classList.add('visible');
         importStageText.textContent = data.stage_msg || data.state;
-        importStageText.style.color = (data.state === 'error') ? 'var(--danger)' : 'var(--accent)';
+        importStageText.style.color = (data.state === 'error')
+          ? 'var(--danger)'
+          : (data.warning_msg ? '#ffe9a8' : 'var(--accent)');
         importElapsed.textContent = formatTime(data.elapsed_sec || 0);
         if (data.state !== 'error' && pct >= 0) {
           importBarTrack.classList.add('visible');
@@ -2220,9 +2228,15 @@
         }
 
         if (data.state === 'error') {
+          importErrorMsg.classList.remove('import-warning-msg');
           importErrorMsg.textContent = data.error_msg || 'Import failed.';
           importErrorMsg.style.display = 'block';
+        } else if (data.warning_msg) {
+          importErrorMsg.classList.add('import-warning-msg');
+          importErrorMsg.textContent = data.warning_msg;
+          importErrorMsg.style.display = 'block';
         } else {
+          importErrorMsg.classList.remove('import-warning-msg');
           importErrorMsg.style.display = 'none';
         }
 
