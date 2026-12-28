@@ -571,6 +571,24 @@ stop_web_service() {
     fi
 }
 
+# Reinstalling: restart the web player service if tinydvd-web-service set one
+# up for this PREFIX and it's currently running, so it picks up the new code
+restart_web_service() {
+    local unit="/etc/systemd/system/tinydvd-web.service"
+    [[ -f "$unit" && "$(head -n 1 "$unit")" == "# Installed by tinydvd-web-service" ]] || return 0
+    grep -qF "ExecStart=${BIN_DIR}/tinydvd " "$unit" || return 0  # another prefix's
+    [[ -d /run/systemd/system ]] && command -v systemctl >/dev/null 2>&1 || return 0
+    systemctl is-active --quiet tinydvd-web.service || return 0
+    if [[ "$(id -u)" -eq 0 ]]; then
+        echo "Restarting tinydvd-web.service..."
+        if ! systemctl restart tinydvd-web.service; then
+            echo "Warning: couldn't restart tinydvd-web.service; run 'sudo systemctl restart tinydvd-web'." >&2
+        fi
+    else
+        echo "Note: tinydvd-web.service is running; restart it with: sudo systemctl restart tinydvd-web"
+    fi
+}
+
 if [[ "$UNINSTALL" -eq 1 ]]; then
     echo "=== Uninstalling tinydvd from ${PREFIX} ==="
     FOUND=0
@@ -802,6 +820,7 @@ Exec=${BIN_DIR}/tinydvd -f %f|"
     sed -e "s|@LIB_DIR@|${LIB_DIR}|g" -e "s|@PYTHON@|${VENV_PYTHON}|g" \
         "${ROOT_DIR}/scripts/tinydvd-web-service" > "${BIN_DIR}/tinydvd-web-service"
     chmod 755 "${BIN_DIR}/tinydvd-web-service"
+    restart_web_service
 
     echo ""
     echo "Installed cleanly with isolated Python runtime (${VENV_PYTHON})."
