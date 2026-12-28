@@ -6,6 +6,8 @@
 #include <stdio.h>
 #include <time.h>
 
+#define SPU_MAX_SUBTITLE_NS 10000000000ULL
+
 #ifdef __APPLE__
 #include <OpenGL/gl.h>
 #else
@@ -335,7 +337,11 @@ static void parse_dcsq(spu_compositor_t *spu, const uint8_t *data, size_t total_
                 case 0x02: /* STP_DSP */
                     if (is_delayed) {
                         /* Delayed STP_DSP: schedule subtitle expiration (1 tick = 1024/90000 s = 11.377ms) */
-                        spu->expire_monotonic_ns = spu_monotonic_nanos() + (uint64_t)dcsq_stm * 11377778ULL;
+                        uint64_t delay_ns = (uint64_t)dcsq_stm * 11377778ULL;
+                        if (!spu->highlight.active && delay_ns > SPU_MAX_SUBTITLE_NS) {
+                            delay_ns = SPU_MAX_SUBTITLE_NS;
+                        }
+                        spu->expire_monotonic_ns = spu_monotonic_nanos() + delay_ns;
                     } else {
                         spu->display_on = false;
                     }
@@ -382,6 +388,9 @@ static void parse_dcsq(spu_compositor_t *spu, const uint8_t *data, size_t total_
             break;
         }
         curr = next_dcsq;
+    }
+    if (spu->display_on && !spu->highlight.active && spu->expire_monotonic_ns == 0) {
+        spu->expire_monotonic_ns = spu_monotonic_nanos() + SPU_MAX_SUBTITLE_NS;
     }
 }
 

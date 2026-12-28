@@ -23,10 +23,14 @@ import time
 
 from tinydvd_core import DesktopUIEvent, TinyDVDCore
 import tinydvd_archive
+import tinydvd_subtitles
 from tinydvd_library import (
     IMPORT_DONE,
     IMPORT_ERROR,
     IMPORT_IDLE,
+    SUB_DONE,
+    SUB_ERROR,
+    SUB_IDLE,
     CatalogItem,
     TinyDVDLibrary,
     detect_default_source,
@@ -40,6 +44,7 @@ FOCUS_NONE = 0
 FOCUS_SEARCH = 1
 FOCUS_MODAL_SOURCE = 2
 FOCUS_MODAL_TITLE = 3
+FOCUS_SUB_HF_TOKEN = 4
 
 ALIGN_LEFT = 0
 ALIGN_CENTER = 1
@@ -63,6 +68,7 @@ SDLK_a = ord("a")
 SDLK_c = ord("c")
 SDLK_f = ord("f")
 SDLK_m = ord("m")
+SDLK_n = ord("n")
 SDLK_q = ord("q")
 SDLK_r = ord("r")
 SDLK_s = ord("s")
@@ -94,6 +100,7 @@ PLAYER_KEYS = [
     ((SDLK_PERIOD,), False, b"seek_rel", 10.0),
     ((SDLK_LEFTBRACKET, SDLK_PAGEUP), False, b"prev_chapter", 0.0),
     ((SDLK_RIGHTBRACKET, SDLK_PAGEDOWN), False, b"next_chapter", 0.0),
+    ((SDLK_n,), False, b"skip", 0.0),
     ((SDLK_c, SDLK_s), False, b"cycle_subs", 0.0),
     ((SDLK_a,), False, b"cycle_audio", 0.0),
     ((SDLK_RETURN, SDLK_KP_ENTER), False, b"activate", 0.0),
@@ -109,6 +116,7 @@ PLAYER_KEY_HELP = [
     ("Down / Up", "In a title: seek -60s / +60s"),
     (", / .", "Seek -10s / +10s"),
     ("[ / ] or PgUp / PgDn", "Previous / next chapter"),
+    ("N", "Next track: skip to end of current video (ads, warnings)"),
     ("0 - 9", "Jump to 0% - 90% of the title"),
     ("Enter / mouse click", "Activate the selected menu button"),
     ("Space", "Toggle pause (or activate DVD menu button)"),
@@ -474,6 +482,7 @@ class TinyDVDDesktopUI:
         self.tf_search = TextField()
         self.tf_source = TextField()
         self.tf_title = TextField()
+        self.tf_hf_token = TextField()
         self.enrich_checked = True
         self.dragging_tf = False
 
@@ -499,8 +508,22 @@ class TinyDVDDesktopUI:
         self.log_scroll_offset = 0.0
         self.copy_log_feedback_ms = 0
 
+        self.sub_modal_open = False
+        self.sub_modal_disc_id = ""
+        sub_prefs = tinydvd_subtitles.load_preferences()
+        self.sub_mode = sub_prefs["mode"]
+        self.sub_model = sub_prefs["model"]
+        self.last_sub_state = SUB_IDLE
+        self.last_sub_active = False
+        self.dismissed_sub_job_id = 0
+        self.hf_token_feedback = ""
+        self.local_sub_err = ""
+        self.sub_log_scroll_offset = 0.0
+        self.copy_sub_log_feedback_ms = 0
+
         self.attempted_thumbs: set[str] = set()
         self.card_hits: list[tuple[Rect, int]] = []
+        self.card_sub_hits: list[tuple[Rect, int]] = []
 
         # Layout rects in logical window coordinates
         self.r_search = Rect()
@@ -514,6 +537,7 @@ class TinyDVDDesktopUI:
         self.r_hud_play_pause = Rect()
         self.r_hud_prev_chap = Rect()
         self.r_hud_next_chap = Rect()
+        self.r_hud_skip = Rect()
         self.r_hud_menu = Rect()
         self.r_hud_esc = Rect()
         self.r_hud_remote = Rect()
@@ -563,6 +587,19 @@ class TinyDVDDesktopUI:
         self.r_modal_play = Rect()
         self.r_modal_keep = Rect()
 
+        self.r_sub_box = Rect()
+        self.r_sub_close = Rect()
+        self.r_sub_modes: list[tuple[str, Rect]] = []
+        self.r_sub_models: list[tuple[str, Rect]] = []
+        self.r_sub_hf_token = Rect()
+        self.r_sub_hf_save = Rect()
+        self.r_sub_hf_clear = Rect()
+        self.r_sub_regen_hits: list[tuple[dict, Rect]] = []
+        self.r_sub_copy_log = Rect()
+        self.r_sub_start = Rect()
+        self.r_sub_cancel = Rect()
+        self.r_sub_done = Rect()
+
         self.sync_catalog_snapshot()
         self.last_catalog_gen = self.lib.get_generation()
 
@@ -584,6 +621,31 @@ class TinyDVDDesktopUI:
                 "result_title": self.lib.imp_result_title,
                 "logs": list(self.lib.imp_logs),
             }
+
+    def _read_subtitle_snapshot(self) -> dict:
+        with self.lib.sub_lock:
+            elapsed = int(time.time() - self.lib.sub_start_time) if self.lib.sub_start_time > 0 else 0
+            return {
+                "state": self.lib.sub_state,
+                "active": self.lib.sub_active,
+                "job_id": self.lib.sub_job_id,
+                "elapsed_sec": elapsed,
+                "disc_id": self.lib.sub_disc_id,
+                "disc_title": self.lib.sub_disc_title,
+                "stage_msg": self.lib.sub_stage_msg,
+                "progress_pct": self.lib.sub_progress_pct,
+                "error_msg": self.lib.sub_error_msg,
+                "logs": list(self.lib.sub_logs),
+            }
+
+    def _is_sub_just_finished(self, sub_st: dict) -> bool:
+        return (
+            (not sub_st["active"])
+            and (sub_st["state"] == SUB_DONE)
+            and (sub_st["disc_id"] == self.sub_modal_disc_id)
+            and (sub_st["job_id"] > 0)
+            and (sub_st["job_id"] != self.dismissed_sub_job_id)
+        )
 
     def sync_catalog_snapshot(self) -> None:
         _is_lib, items, _tpath = self.lib.get_snapshot()
@@ -613,6 +675,7 @@ class TinyDVDDesktopUI:
             self.selected_filtered = len(self.filtered_indices) - 1
 
     def open_import_modal(self) -> None:
+        self.sub_modal_open = False
         self.import_modal_open = True
         self.dragging_tf = False
         self.copy_log_feedback_ms = 0
@@ -674,6 +737,89 @@ class TinyDVDDesktopUI:
             self.tf_title.set_text("")
             self.focus = FOCUS_NONE
             self.dragging_tf = False
+        self.dirty = True
+
+    def copy_sub_log_to_clipboard(self) -> None:
+        st = self._read_subtitle_snapshot()
+        log_concat = "\n".join(st["logs"])
+        disp_err = self.local_sub_err or st["error_msg"]
+        stage_msg = st["stage_msg"]
+        if log_concat and disp_err:
+            combined = f"{log_concat}\nError: {disp_err}"
+        elif log_concat:
+            combined = log_concat
+        elif disp_err:
+            combined = disp_err
+        elif stage_msg:
+            combined = stage_msg
+        else:
+            return
+        self.core.lib.tdvd_desktop_set_clipboard(combined.encode("utf-8"))
+        now = int(self.core.lib.tdvd_desktop_get_ticks())
+        self.copy_sub_log_feedback_ms = 1 if now == 0 else now
+        self.dirty = True
+
+    def open_subtitles_modal(self, item: CatalogItem) -> None:
+        self.import_modal_open = False
+        self.sub_modal_open = True
+        self.sub_modal_disc_id = item.id
+        self.focus = FOCUS_NONE
+        self.dragging_tf = False
+        self.tf_hf_token.set_text("")
+        self.hf_token_feedback = ""
+        self.local_sub_err = ""
+        self.copy_sub_log_feedback_ms = 0
+        self.sub_log_scroll_offset = 0.0
+        prefs = tinydvd_subtitles.load_preferences()
+        self.sub_mode = prefs["mode"]
+        self.sub_model = prefs["model"]
+        self._layout_key = None
+        self.dirty = True
+
+    def close_subtitles_modal(self) -> None:
+        sub_st = self._read_subtitle_snapshot()
+        if (not sub_st["active"]) and (sub_st["state"] == SUB_DONE) and (sub_st["job_id"] > 0):
+            self.dismissed_sub_job_id = sub_st["job_id"]
+        self.sub_modal_open = False
+        if self.focus == FOCUS_SUB_HF_TOKEN:
+            self.focus = FOCUS_NONE
+            self.dragging_tf = False
+        self._layout_key = None
+        self.dirty = True
+
+    def _save_hf_token_from_field(self, clear_if_empty: bool = False) -> None:
+        tok = self.tf_hf_token.text.strip()
+        if tok:
+            tinydvd_subtitles.save_hf_token(tok)
+            self.tf_hf_token.set_text("")
+            self.hf_token_feedback = "Saved"
+        elif clear_if_empty:
+            tinydvd_subtitles.save_hf_token("")
+            self.tf_hf_token.set_text("")
+            self.hf_token_feedback = "Cleared"
+        self._layout_key = None
+        self.dirty = True
+
+    def start_subtitles_from_modal(self, mode: str = "", model: str = "", replace_id: str = "") -> None:
+        if not self.sub_modal_disc_id:
+            return
+        if self.tf_hf_token.text.strip():
+            self._save_hf_token_from_field()
+        chosen_mode = mode or self.sub_mode
+        chosen_model = model or self.sub_model
+        self.local_sub_err = ""
+        ok, err = self.lib.start_subtitles(
+            self.sub_modal_disc_id,
+            mode=chosen_mode,
+            model=chosen_model,
+            replace_id=replace_id,
+        )
+        if not ok:
+            self.local_sub_err = err or "Failed to start subtitle generation."
+        else:
+            self.sub_mode = chosen_mode
+            self.sub_model = chosen_model
+            self._layout_key = None
         self.dirty = True
 
     def copy_import_log_to_clipboard(self) -> None:
@@ -785,7 +931,7 @@ class TinyDVDDesktopUI:
     def is_point_over_player_chrome(
         self, mx: float, my: float, win_w: int, win_h: int, bars_visible: bool
     ) -> bool:
-        if self.shortcuts_open or self.import_modal_open:
+        if self.shortcuts_open or self.import_modal_open or self.sub_modal_open:
             return True
         if bars_visible and (my < 60.0 or my >= float(win_h) - 92.0):
             return True
@@ -795,13 +941,15 @@ class TinyDVDDesktopUI:
 
     def _active_textfield(self, in_player_view: bool = False) -> TextField | None:
         if self.focus == FOCUS_SEARCH:
-            if in_player_view or self.import_modal_open:
+            if in_player_view or self.import_modal_open or self.sub_modal_open:
                 return None
             return self.tf_search
         if self.focus == FOCUS_MODAL_SOURCE:
             return self.tf_source
         if self.focus == FOCUS_MODAL_TITLE:
             return self.tf_title
+        if self.focus == FOCUS_SUB_HF_TOKEN:
+            return self.tf_hf_token if self.sub_modal_open else None
         return None
 
     def _textfield_geometry(self, focus: int) -> tuple[Rect, float] | None:
@@ -811,6 +959,8 @@ class TinyDVDDesktopUI:
             return self.r_modal_source, 12.0
         if focus == FOCUS_MODAL_TITLE:
             return self.r_modal_title, 12.0
+        if focus == FOCUS_SUB_HF_TOKEN:
+            return self.r_sub_hf_token, 12.0
         return None
 
     def _handle_textfield_mouse_down(self, target_focus: int, x: int, clicks: int, keymod: int = 0) -> None:
@@ -857,6 +1007,7 @@ class TinyDVDDesktopUI:
         self.r_hud_play_pause = Rect()
         self.r_hud_prev_chap = Rect()
         self.r_hud_next_chap = Rect()
+        self.r_hud_skip = Rect()
         self.r_hud_menu = Rect()
         self.r_hud_esc = Rect()
         self.r_hud_remote = Rect()
@@ -887,7 +1038,21 @@ class TinyDVDDesktopUI:
         self.r_modal_done = Rect()
         self.r_modal_play = Rect()
         self.r_modal_keep = Rect()
+
+        self.r_sub_box = Rect()
+        self.r_sub_close = Rect()
+        self.r_sub_modes: list[tuple[str, Rect]] = []
+        self.r_sub_models: list[tuple[str, Rect]] = []
+        self.r_sub_hf_token = Rect()
+        self.r_sub_hf_save = Rect()
+        self.r_sub_hf_clear = Rect()
+        self.r_sub_regen_hits: list[tuple[dict, Rect]] = []
+        self.r_sub_copy_log = Rect()
+        self.r_sub_start = Rect()
+        self.r_sub_cancel = Rect()
+        self.r_sub_done = Rect()
         self.card_hits = []
+        self.card_sub_hits = []
 
         if in_player_view:
             self.r_back_lib = Rect(16.0, 12.0, 108.0, 34.0)
@@ -905,6 +1070,7 @@ class TinyDVDDesktopUI:
                 ("r_hud_play_pause", 36.0),
                 ("r_hud_prev_chap", 36.0),
                 ("r_hud_next_chap", 36.0),
+                ("r_hud_skip", 50.0),
                 ("r_hud_menu", 58.0),
                 ("r_hud_esc", 50.0),
             ):
@@ -995,7 +1161,16 @@ class TinyDVDDesktopUI:
                     c_idx = fi % cols
                     cx = pad + c_idx * (card_w + gap)
                     cy = grid_top + r_idx * (card_h + gap) - self.scroll_y
-                    self.card_hits.append((Rect(cx, cy, card_w, card_h), cat_idx))
+                    card_rect = Rect(cx, cy, card_w, card_h)
+                    self.card_hits.append((card_rect, cat_idx))
+                    it = self.items_snapshot[cat_idx]
+                    sub_lbl = self._card_sub_label(it)
+                    btn_w = max(54.0, min(98.0, self._measure_text(sub_lbl, 10.5, bold=True) + 16.0))
+                    footer_cy = cy + card_h - 17.0
+                    self.card_sub_hits.append((
+                        Rect(cx + card_w - 12.0 - 54.0 - btn_w, footer_cy - 11.0, btn_w, 22.0),
+                        cat_idx,
+                    ))
 
         if self.import_modal_open:
             imp = self._read_import_snapshot()
@@ -1036,7 +1211,7 @@ class TinyDVDDesktopUI:
                 self.r_modal_title = Rect(inner_x, cur_y, inner_w, 36.0)
                 cur_y += 48.0
                 self.r_modal_enrich = Rect(inner_x, cur_y, inner_w, 26.0)
-                cur_y += 34.0
+                cur_y += 38.0
 
             if show_progress:
                 pbox_h = my + mh - 66.0 - cur_y
@@ -1063,6 +1238,154 @@ class TinyDVDDesktopUI:
             if active:
                 xw = 124.0
                 self.r_modal_cancel = Rect(rx - xw, footer_y, xw, 36.0)
+
+        if self.sub_modal_open:
+            sub_st = self._read_subtitle_snapshot()
+            active = sub_st["active"]
+            st = sub_st["state"]
+            just_finished = self._is_sub_just_finished(sub_st)
+            sub_avail = tinydvd_subtitles.is_available()
+            show_form = (not active) and (not just_finished) and sub_avail
+            sub_item = self._sub_modal_item()
+            existing_subs = sub_item.auto_subtitles if sub_item else []
+            shown_subs = existing_subs[:4]
+            disc_h = 74.0
+            list_h = 26.0 + (len(shown_subs) * 44.0 if shown_subs else 30.0)
+            form_h = 154.0 if show_form else (44.0 if not sub_avail else 0.0)
+            show_err = (st == SUB_ERROR and (not sub_st["disc_id"] or sub_st["disc_id"] == self.sub_modal_disc_id))
+            show_progress = active or just_finished or show_err or bool(self.local_sub_err)
+            prog_h = 216.0 if show_progress else 0.0
+
+            mw = min(580.0, float(win_w) - 40.0)
+            mh = 114.0 + disc_h + list_h + form_h + prog_h
+            if mh > float(win_h) - 32.0:
+                mh = float(win_h) - 32.0
+
+            mx = (float(win_w) - mw) * 0.5
+            my = (float(win_h) - mh) * 0.5
+            self.r_sub_box = Rect(mx, my, mw, mh)
+            self.r_sub_close = Rect(mx + mw - 48.0, my + 18.0, 28.0, 28.0)
+
+            cur_y = my + 64.0
+            inner_x = mx + 24.0
+            inner_w = mw - 48.0
+
+            cur_y += disc_h
+            cur_y += 24.0
+            if shown_subs:
+                for entry in shown_subs:
+                    if show_form:
+                        row_r = Rect(inner_x + inner_w - 104.0, cur_y + 5.0, 94.0, 28.0)
+                        self.r_sub_regen_hits.append((entry, row_r))
+                    cur_y += 44.0
+            else:
+                cur_y += 30.0
+
+            if show_form:
+                cur_y += 20.0
+                self.r_sub_modes = self._layout_pill_row(
+                    inner_x, cur_y, inner_w,
+                    [("source", 160.0), ("english", 172.0)], 28.0, 8.0,
+                )
+                cur_y += 34.0
+                self.r_sub_models = self._layout_pill_row(
+                    inner_x, cur_y, inner_w,
+                    [(m, 80.0) for m in tinydvd_subtitles.SUPPORTED_MODELS], 28.0, 8.0,
+                )
+                cur_y += 34.0
+                cur_y += 22.0
+                has_tok = tinydvd_subtitles.has_hf_token()
+                btn_w = 66.0
+                if has_tok:
+                    tf_w = inner_w - (btn_w * 2.0 + 16.0)
+                    self.r_sub_hf_token = Rect(inner_x, cur_y, tf_w, 34.0)
+                    self.r_sub_hf_save = Rect(inner_x + tf_w + 8.0, cur_y, btn_w, 34.0)
+                    self.r_sub_hf_clear = Rect(inner_x + tf_w + 8.0 + btn_w + 8.0, cur_y, btn_w, 34.0)
+                else:
+                    tf_w = inner_w - (btn_w + 8.0)
+                    self.r_sub_hf_token = Rect(inner_x, cur_y, tf_w, 34.0)
+                    self.r_sub_hf_save = Rect(inner_x + tf_w + 8.0, cur_y, btn_w, 34.0)
+                cur_y += 44.0
+            elif not sub_avail:
+                cur_y += 44.0
+
+            if show_progress:
+                pbox_h = my + mh - 66.0 - cur_y
+                if pbox_h > 40.0:
+                    self.r_sub_copy_log = Rect(inner_x + inner_w - 162.0, cur_y + 5.0, 82.0, 26.0)
+
+            footer_y = my + mh - 52.0
+            rx = mx + mw - 24.0
+            if show_form:
+                sw_btn = 156.0
+                self.r_sub_start = Rect(rx - sw_btn, footer_y, sw_btn, 36.0)
+                rx -= sw_btn + 10.0
+            cw = 84.0
+            self.r_sub_done = Rect(rx - cw, footer_y, cw, 36.0)
+            rx -= cw + 10.0
+            if active:
+                xw = 110.0
+                self.r_sub_cancel = Rect(rx - xw, footer_y, xw, 36.0)
+
+    @staticmethod
+    def _card_sub_label(item: CatalogItem) -> str:
+        if not item.auto_subtitles:
+            return "Subs"
+        codes = ",".join(
+            str(s.get("language") or "").upper()
+            for s in item.auto_subtitles[:2]
+            if s.get("language")
+        )
+        return f"Subs ({codes})" if codes else "Subs"
+
+    def _sub_modal_item(self) -> CatalogItem | None:
+        if not self.sub_modal_disc_id:
+            return None
+        for it in self.items_snapshot:
+            if it.id == self.sub_modal_disc_id:
+                return it
+        return self.lib.find_by_id(self.sub_modal_disc_id)
+
+    @staticmethod
+    def _layout_pill_row(
+        x: float, y: float, max_w: float, items: list[tuple[str, float]], h: float, gap: float
+    ) -> list[tuple[str, Rect]]:
+        out: list[tuple[str, Rect]] = []
+        cx = x
+        for val, w in items:
+            pw = min(w, max(44.0, (x + max_w) - cx))
+            if pw < 36.0:
+                break
+            out.append((val, Rect(cx, y, pw, h)))
+            cx += pw + gap
+        return out
+
+    def _draw_checkbox(self, r: Rect, checked: bool, label: str, disabled: bool = False) -> None:
+        cb = Rect(r.x, r.y + 4.0, 18.0, 18.0)
+        if checked and not disabled:
+            self.core.lib.tdvd_canvas_rounded_rect(
+                self.ctx, cb.x, cb.y, cb.w, cb.h, 4.0, 0,
+                0.40, 0.99, 0.95, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0
+            )
+            self._draw_text("✓", cb.x, cb.y + 1.0, cb.w, 1, 13.0, True, False, (0.043, 0.047, 0.063, 1.0), ALIGN_CENTER)
+        else:
+            alpha = 0.16 if disabled else 0.35
+            self.core.lib.tdvd_canvas_rounded_rect(
+                self.ctx, cb.x, cb.y, cb.w, cb.h, 4.0, 0,
+                0.043, 0.047, 0.063, 1.0, 1.2, 1.0, 1.0, 1.0, alpha
+            )
+        txt_rgba = (0.50, 0.53, 0.60, 0.85) if disabled else (0.77, 0.78, 0.78, 0.98)
+        self._draw_text(
+            label, cb.x + 26.0, cb.y + cb.h * 0.5, max(40.0, r.w - 28.0), 1, 13.0, False, False,
+            txt_rgba, ALIGN_LEFT, vcenter=True,
+        )
+
+    def _draw_pill_options(
+        self, rects: list[tuple[str, Rect]], selected: str, labels: dict[str, str], blocked: bool = False
+    ) -> None:
+        for val, r in rects:
+            hov = (not blocked) and r.contains(self.mouse_x, self.mouse_y)
+            self._draw_button(r, labels.get(val, val), val == selected, False, hov)
 
     def _draw_text(
         self,
@@ -1164,6 +1487,7 @@ class TinyDVDDesktopUI:
         rounded_pill: bool,
         left_pad: float,
         right_pad: float,
+        masked: bool = False,
     ) -> None:
         radius = (r.h * 0.5) if rounded_pill else 8.0
         stroke = (0.40, 0.99, 0.95, 0.95) if focused else (1.0, 1.0, 1.0, 0.18)
@@ -1212,8 +1536,9 @@ class TinyDVDDesktopUI:
                     0.40, 0.99, 0.95, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0
                 )
         else:
-            cur_px = self._measure_text(tf.text[: tf.cursor], 13.5)
-            full_w = self._measure_text(tf.text, 13.5)
+            disp_text = ("*" * len(tf.text)) if masked else tf.text
+            cur_px = self._measure_text(disp_text[: tf.cursor], 13.5)
+            full_w = self._measure_text(disp_text, 13.5)
             vis_w = max(12.0, inner_w - 6.0)
 
             if cur_px < tf.scroll_x:
@@ -1229,8 +1554,8 @@ class TinyDVDDesktopUI:
 
             if focused and tf.has_selection():
                 sel_s, sel_e = tf.get_selection()
-                start_px = self._measure_text(tf.text[:sel_s], 13.5)
-                end_px = self._measure_text(tf.text[:sel_e], 13.5)
+                start_px = self._measure_text(disp_text[:sel_s], 13.5)
+                end_px = self._measure_text(disp_text[:sel_e], 13.5)
                 hx = inner_x + start_px - tf.scroll_x
                 hw = max(2.0, end_px - start_px)
                 self.core.lib.tdvd_canvas_rounded_rect(
@@ -1239,7 +1564,7 @@ class TinyDVDDesktopUI:
                 )
 
             self._draw_text(
-                tf.text,
+                disp_text,
                 inner_x - tf.scroll_x,
                 center_y,
                 0.0,
@@ -1304,7 +1629,7 @@ class TinyDVDDesktopUI:
                 "+ Import DVD",
                 True,
                 False,
-                (not self.import_modal_open) and self.r_empty_import.contains(self.mouse_x, self.mouse_y),
+                (not self.import_modal_open and not self.sub_modal_open) and self.r_empty_import.contains(self.mouse_x, self.mouse_y),
             )
         elif not self.filtered_indices:
             self._draw_text(
@@ -1317,7 +1642,9 @@ class TinyDVDDesktopUI:
                 if r.y + r.h < 72.0 or r.y > win_h:
                     continue
                 item = self.items_snapshot[cat_idx]
-                hovered = (not self.import_modal_open) and ((self.hovered_card == i) or (self.selected_filtered == i))
+                hovered = (not self.import_modal_open and not self.sub_modal_open) and (
+                    (self.hovered_card == i) or (self.selected_filtered == i)
+                )
 
                 stroke = (0.40, 0.99, 0.95, 0.95) if hovered else (1.0, 1.0, 1.0, 0.09)
                 stroke_w = 1.8 if hovered else 1.0
@@ -1389,9 +1716,30 @@ class TinyDVDDesktopUI:
 
                 footer_cy = r.y + r.h - 17.0
                 self._draw_text(
-                    item.size_str, ix, footer_cy, iw * 0.6, 1, 12.0, False, False,
+                    item.size_str, ix, footer_cy, iw * 0.45, 1, 12.0, False, False,
                     (0.77, 0.78, 0.78, 0.85), ALIGN_LEFT, vcenter=True,
                 )
+                if i < len(self.card_sub_hits):
+                    sub_r, _ = self.card_sub_hits[i]
+                    sub_hov = (not self.import_modal_open and not self.sub_modal_open) and sub_r.contains(
+                        self.mouse_x, self.mouse_y
+                    )
+                    has_subs = bool(item.auto_subtitles)
+                    sub_fill = (0.12, 0.16, 0.20, 0.98 if sub_hov else 0.88)
+                    sub_stroke = (
+                        (0.40, 0.99, 0.95, 0.95) if sub_hov
+                        else ((0.40, 0.99, 0.95, 0.45) if has_subs else (1.0, 1.0, 1.0, 0.16))
+                    )
+                    sub_txt = (0.40, 0.99, 0.95, 1.0) if (has_subs or sub_hov) else (0.84, 0.86, 0.90, 0.92)
+                    self.core.lib.tdvd_canvas_rounded_rect(
+                        self.ctx, sub_r.x, sub_r.y, sub_r.w, sub_r.h, 5.0, 0,
+                        *sub_fill, 1.0, *sub_stroke
+                    )
+                    self._draw_text(
+                        self._card_sub_label(item),
+                        sub_r.x + 4.0, sub_r.y + sub_r.h * 0.5, sub_r.w - 8.0, 1,
+                        10.5, has_subs, False, sub_txt, ALIGN_CENTER, vcenter=True,
+                    )
                 self._draw_text(
                     "Play ▶", ix, footer_cy, iw, 1, 12.5, True, False,
                     (0.40, 0.99, 0.95, 1.0), ALIGN_RIGHT, vcenter=True,
@@ -1693,6 +2041,7 @@ class TinyDVDDesktopUI:
                 self._draw_hud_icon_btn(r, icon_id, 5.5, False, self.pressed_hud_id == hud_id, hov)
 
             for r, hud_id, lbl in (
+                (self.r_hud_skip, "skip", "Next"),
                 (self.r_hud_menu, "menu", "Menu"),
                 (self.r_hud_esc, "esc", "Esc"),
             ):
@@ -1842,24 +2191,11 @@ class TinyDVDDesktopUI:
                 10.0,
             )
 
-            cb = Rect(self.r_modal_enrich.x, self.r_modal_enrich.y + 4.0, 18.0, 18.0)
-            if self.enrich_checked:
-                self.core.lib.tdvd_canvas_rounded_rect(
-                    self.ctx, cb.x, cb.y, cb.w, cb.h, 4.0, 0,
-                    0.40, 0.99, 0.95, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0
-                )
-                self._draw_text("✓", cb.x, cb.y + 1.0, cb.w, 1, 13.0, True, False, (0.043, 0.047, 0.063, 1.0), ALIGN_CENTER)
-            else:
-                self.core.lib.tdvd_canvas_rounded_rect(
-                    self.ctx, cb.x, cb.y, cb.w, cb.h, 4.0, 0,
-                    0.043, 0.047, 0.063, 1.0, 1.2, 1.0, 1.0, 1.0, 0.35
-                )
-            self._draw_text(
+            self._draw_checkbox(
+                self.r_modal_enrich, self.enrich_checked,
                 "Fetch movie metadata (director, cast, year, genres)",
-                cb.x + 26.0, cb.y + cb.h * 0.5, iw - 28.0, 1, 13.0, False, False,
-                (0.77, 0.78, 0.78, 0.98), ALIGN_LEFT, vcenter=True,
             )
-            cur_y = self.r_modal_enrich.y + 34.0
+            cur_y = self.r_modal_enrich.y + 38.0
 
         conflict = self.import_conflict if not active else ""
         display_err = self.local_import_err or err_msg
@@ -1868,80 +2204,23 @@ class TinyDVDDesktopUI:
                            "disc, or keep both (the new one is saved beside it)?")
         if st != IMPORT_IDLE or active or display_err:
             pbox_h = b.y + b.h - 66.0 - cur_y
-            if pbox_h > 40.0:
-                self.core.lib.tdvd_canvas_rounded_rect(
-                    self.ctx, ix, cur_y, iw, pbox_h, 8.0, 0,
-                    0.043, 0.047, 0.063, 1.0, 1.0, 1.0, 1.0, 1.0, 0.12
-                )
-                is_err = (st == IMPORT_ERROR) or bool(self.local_import_err) or bool(conflict)
-                s_text = stage_msg or ("Error" if self.local_import_err else "Importing...")
-                if conflict:
-                    s_text = "Name already in use"
-                prog_cy = (
-                    self.r_modal_copy_log.y + self.r_modal_copy_log.h * 0.5
-                    if self.r_modal_copy_log.h > 0.0
-                    else cur_y + 18.0
-                )
-                self._draw_text(
-                    s_text, ix + 12.0, prog_cy, iw - 180.0, 1, 13.5, True, False,
-                    (1.0, 0.30, 0.30, 1.0) if is_err else (0.40, 0.99, 0.95, 1.0),
-                    ALIGN_LEFT, vcenter=True,
-                )
-
-                copy_lbl = "Copied!" if self.copy_log_feedback_ms != 0 else "Copy Log"
-                self._draw_button(
-                    self.r_modal_copy_log, copy_lbl, False, False,
-                    self.r_modal_copy_log.contains(self.mouse_x, self.mouse_y),
-                )
-
-                tbuf = f"{elapsed // 60:02d}:{elapsed % 60:02d}"
-                self._draw_text(
-                    tbuf, ix + iw - 74.0, prog_cy, 62.0, 1, 13.0, False, True,
-                    (0.77, 0.78, 0.78, 0.9), ALIGN_RIGHT, vcenter=True,
-                )
-
-                log_y = cur_y + 36.0
-                if (not is_err) and progress_pct >= 0:
-                    bar_w = iw - 24.0
-                    self.core.lib.tdvd_canvas_rounded_rect(
-                        self.ctx, ix + 12.0, log_y, bar_w, 6.0, 3.0, 0,
-                        1.0, 1.0, 1.0, 0.14, 0.0, 0.0, 0.0, 0.0, 0.0
-                    )
-                    fill_w = bar_w * (max(0.0, min(100.0, float(progress_pct))) / 100.0)
-                    if fill_w > 0.5:
-                        self.core.lib.tdvd_canvas_rounded_rect(
-                            self.ctx, ix + 12.0, log_y, max(fill_w, 6.0), 6.0, 3.0, 0,
-                            0.40, 0.99, 0.95, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0
-                        )
-                    log_y += 14.0
-                if is_err and display_err:
-                    lines = 2 if conflict else 1
-                    self.core.lib.tdvd_canvas_rounded_rect(
-                        self.ctx, ix + 12.0, log_y, iw - 24.0, 16.0 + 15.0 * lines, 5.0, 0,
-                        1.0, 0.30, 0.30, 0.14, 0.0, 0.0, 0.0, 0.0, 0.0
-                    )
-                    self._draw_text(
-                        display_err, ix + 20.0, log_y + 7.0, iw - 40.0, lines, 12.0, False, False,
-                        (1.0, 0.45, 0.45, 1.0), ALIGN_LEFT,
-                    )
-                    log_y += 22.0 + 15.0 * lines
-
-                log_h = cur_y + pbox_h - 10.0 - log_y
-                if log_h > 24.0:
-                    self.core.lib.tdvd_canvas_draw_log_block(
-                        self.ctx,
-                        log_concat.encode("utf-8"),
-                        ix + 10.0,
-                        log_y,
-                        iw - 20.0,
-                        log_h,
-                        11.5,
-                        float(self.log_scroll_offset),
-                        0.66,
-                        0.70,
-                        0.82,
-                        0.95,
-                    )
+            s_text = "Name already in use" if conflict else (
+                stage_msg or ("Error" if self.local_import_err else "Importing...")
+            )
+            is_err = (st == IMPORT_ERROR) or bool(self.local_import_err) or bool(conflict)
+            self._draw_log_progress_box(
+                ix, cur_y, iw, pbox_h,
+                s_text=s_text,
+                is_err=is_err,
+                elapsed=elapsed,
+                progress_pct=progress_pct,
+                display_err=display_err,
+                err_lines=2 if conflict else 1,
+                log_concat=log_concat,
+                log_scroll=self.log_scroll_offset,
+                copy_btn=self.r_modal_copy_log,
+                copied=self.copy_log_feedback_ms != 0,
+            )
 
         if active:
             self._draw_button(
@@ -1972,6 +2251,279 @@ class TinyDVDDesktopUI:
                 self.r_modal_play.contains(self.mouse_x, self.mouse_y),
             )
 
+    def _draw_log_progress_box(
+        self,
+        ix: float,
+        cur_y: float,
+        iw: float,
+        pbox_h: float,
+        *,
+        s_text: str,
+        is_err: bool,
+        elapsed: int,
+        progress_pct: int,
+        display_err: str,
+        err_lines: int,
+        log_concat: str,
+        log_scroll: float,
+        copy_btn: Rect,
+        copied: bool,
+    ) -> None:
+        if pbox_h <= 40.0:
+            return
+        self.core.lib.tdvd_canvas_rounded_rect(
+            self.ctx, ix, cur_y, iw, pbox_h, 8.0, 0,
+            0.043, 0.047, 0.063, 1.0, 1.0, 1.0, 1.0, 1.0, 0.12
+        )
+        prog_cy = copy_btn.y + copy_btn.h * 0.5 if copy_btn.h > 0.0 else cur_y + 18.0
+        self._draw_text(
+            s_text, ix + 12.0, prog_cy, iw - 180.0, 1, 13.5, True, False,
+            (1.0, 0.30, 0.30, 1.0) if is_err else (0.40, 0.99, 0.95, 1.0),
+            ALIGN_LEFT, vcenter=True,
+        )
+        copy_lbl = "Copied!" if copied else "Copy Log"
+        self._draw_button(
+            copy_btn, copy_lbl, False, False,
+            copy_btn.contains(self.mouse_x, self.mouse_y),
+        )
+        tbuf = f"{elapsed // 60:02d}:{elapsed % 60:02d}"
+        self._draw_text(
+            tbuf, ix + iw - 74.0, prog_cy, 62.0, 1, 13.0, False, True,
+            (0.77, 0.78, 0.78, 0.9), ALIGN_RIGHT, vcenter=True,
+        )
+        log_y = cur_y + 36.0
+        if (not is_err) and progress_pct >= 0:
+            bar_w = iw - 24.0
+            self.core.lib.tdvd_canvas_rounded_rect(
+                self.ctx, ix + 12.0, log_y, bar_w, 6.0, 3.0, 0,
+                1.0, 1.0, 1.0, 0.14, 0.0, 0.0, 0.0, 0.0, 0.0
+            )
+            fill_w = bar_w * (max(0.0, min(100.0, float(progress_pct))) / 100.0)
+            if fill_w > 0.5:
+                self.core.lib.tdvd_canvas_rounded_rect(
+                    self.ctx, ix + 12.0, log_y, max(fill_w, 6.0), 6.0, 3.0, 0,
+                    0.40, 0.99, 0.95, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0
+                )
+            log_y += 14.0
+        if is_err and display_err:
+            self.core.lib.tdvd_canvas_rounded_rect(
+                self.ctx, ix + 12.0, log_y, iw - 24.0, 16.0 + 15.0 * err_lines, 5.0, 0,
+                1.0, 0.30, 0.30, 0.14, 0.0, 0.0, 0.0, 0.0, 0.0
+            )
+            self._draw_text(
+                display_err, ix + 20.0, log_y + 7.0, iw - 40.0, err_lines, 12.0, False, False,
+                (1.0, 0.45, 0.45, 1.0), ALIGN_LEFT,
+            )
+            log_y += 22.0 + 15.0 * err_lines
+        log_h = cur_y + pbox_h - 10.0 - log_y
+        if log_h > 24.0:
+            self.core.lib.tdvd_canvas_draw_log_block(
+                self.ctx,
+                log_concat.encode("utf-8"),
+                ix + 10.0,
+                log_y,
+                iw - 20.0,
+                log_h,
+                11.5,
+                float(log_scroll),
+                0.66,
+                0.70,
+                0.82,
+                0.95,
+            )
+
+    def _render_subtitles_modal(self, win_w: int, win_h: int) -> None:
+        self.core.lib.tdvd_canvas_rounded_rect(
+            self.ctx, 0.0, 0.0, float(win_w), float(win_h), 0.0, 0,
+            0.0, 0.0, 0.0, 0.72, 0.0, 0.0, 0.0, 0.0, 0.0
+        )
+        b = self.r_sub_box
+        self.core.lib.tdvd_canvas_rounded_rect(
+            self.ctx, b.x, b.y, b.w, b.h, 12.0, 0,
+            0.122, 0.157, 0.200, 0.98, 1.0, 1.0, 1.0, 1.0, 0.20
+        )
+        sub_item = self._sub_modal_item()
+        title_str = f"Subtitles — {sub_item.title}" if sub_item else "Automatic Subtitles"
+        title_cy = self.r_sub_close.y + self.r_sub_close.h * 0.5
+        self._draw_text(
+            title_str, b.x + 24.0, title_cy, b.w - 88.0, 1, 18.0, True, False,
+            (1.0, 1.0, 1.0, 1.0), ALIGN_LEFT, vcenter=True,
+        )
+        self._draw_button(self.r_sub_close, "", False, False, self.r_sub_close.contains(self.mouse_x, self.mouse_y))
+        self.core.lib.tdvd_canvas_x_icon(
+            self.ctx,
+            self.r_sub_close.x + self.r_sub_close.w * 0.5,
+            title_cy,
+            4.5, 1.7, 1.0, 1.0, 1.0, 0.95,
+        )
+
+        sub_st = self._read_subtitle_snapshot()
+        st = sub_st["state"]
+        active = sub_st["active"]
+        just_finished = self._is_sub_just_finished(sub_st)
+        sub_avail = tinydvd_subtitles.is_available()
+        show_form = (not active) and (not just_finished) and sub_avail
+        ix = b.x + 24.0
+        iw = b.w - 48.0
+        cur_y = b.y + 64.0
+
+        disc_subs = sub_item.disc_subtitles if sub_item else []
+        self._draw_text(
+            "Built-in Disc Subtitles (Main Program)", ix, cur_y, iw, 1, 13.0, True, False,
+            (1.0, 1.0, 1.0, 0.95), ALIGN_LEFT,
+        )
+        self.core.lib.tdvd_canvas_rounded_rect(
+            self.ctx, ix, cur_y + 22.0, iw, 42.0, 8.0, 0,
+            0.043, 0.047, 0.063, 1.0, 1.0, 1.0, 1.0, 1.0, 0.12
+        )
+        disc_summary = tinydvd_subtitles.format_disc_subtitle_summary(disc_subs)
+        disc_color = (1.0, 1.0, 1.0, 0.94) if disc_subs else (0.53, 0.57, 0.69, 0.92)
+        self._draw_text(
+            disc_summary, ix + 12.0, cur_y + 28.0, iw - 24.0, 2, 12.5, False, False,
+            disc_color, ALIGN_LEFT,
+        )
+        cur_y += 74.0
+
+        self._draw_text(
+            "Automatic Subtitles", ix, cur_y, iw, 1, 13.0, True, False,
+            (1.0, 1.0, 1.0, 0.95), ALIGN_LEFT,
+        )
+        cur_y += 24.0
+
+        existing_subs = sub_item.auto_subtitles if sub_item else []
+        if not existing_subs:
+            self._draw_text(
+                "No automatic subtitles generated for this TinyDVD yet.",
+                ix, cur_y + 4.0, iw, 1, 12.5, False, False,
+                (0.53, 0.57, 0.69, 0.92), ALIGN_LEFT,
+            )
+            cur_y += 30.0
+        else:
+            for idx, entry in enumerate(existing_subs[:4]):
+                self.core.lib.tdvd_canvas_rounded_rect(
+                    self.ctx, ix, cur_y, iw, 38.0, 8.0, 0,
+                    0.043, 0.047, 0.063, 1.0, 1.0, 1.0, 1.0, 1.0, 0.12
+                )
+                lang_name = str(entry.get("language_name") or str(entry.get("language") or "Unknown").upper())
+                src_name = str(entry.get("source_language_name") or "")
+                from_txt = (
+                    f" (from {src_name})"
+                    if entry.get("task") == "translate" and src_name and entry.get("source_language") != entry.get("language")
+                    else ""
+                )
+                model_txt = str(entry.get("model") or "")
+                row_lbl = f"{lang_name}{from_txt}" + (f"  •  {model_txt}" if model_txt else "")
+                self._draw_text(
+                    row_lbl, ix + 12.0, cur_y + 19.0, iw - (126.0 if show_form else 24.0), 1, 13.0, True, False,
+                    (1.0, 1.0, 1.0, 0.96), ALIGN_LEFT, vcenter=True,
+                )
+                if show_form and idx < len(self.r_sub_regen_hits):
+                    btn_r = self.r_sub_regen_hits[idx][1]
+                    self._draw_button(
+                        btn_r, "Regenerate", False, False,
+                        btn_r.contains(self.mouse_x, self.mouse_y),
+                    )
+                cur_y += 44.0
+
+        if show_form:
+            self._draw_text(
+                "Language Mode & Whisper Model", ix, cur_y + 2.0, iw, 1, 12.5, True, False,
+                (1.0, 1.0, 1.0, 0.92), ALIGN_LEFT,
+            )
+            cur_y += 20.0
+            self._draw_pill_options(
+                self.r_sub_modes,
+                self.sub_mode,
+                {"source": "Source language", "english": "English (translate)"},
+            )
+            cur_y += 34.0
+            self._draw_pill_options(
+                self.r_sub_models,
+                self.sub_model,
+                {m: m for m in tinydvd_subtitles.SUPPORTED_MODELS},
+            )
+            cur_y += 34.0
+
+            has_tok = tinydvd_subtitles.has_hf_token()
+            tok_status = self.hf_token_feedback or ("Configured" if has_tok else "Not set")
+            self._draw_text(
+                "HuggingFace Token (optional)", ix, cur_y + 2.0, iw - 120.0, 1, 12.5, True, False,
+                (1.0, 1.0, 1.0, 0.92), ALIGN_LEFT,
+            )
+            self._draw_text(
+                tok_status, ix + iw - 120.0, cur_y + 2.0, 120.0, 1, 11.5, False, False,
+                (0.40, 0.99, 0.95, 0.92) if has_tok else (0.53, 0.57, 0.69, 0.9), ALIGN_RIGHT,
+            )
+            cur_y += 22.0
+            self._draw_textfield(
+                self.r_sub_hf_token,
+                self.tf_hf_token,
+                "Saved (enter new hf_... to replace)" if has_tok else "hf_... (optional, faster model downloads)",
+                self.focus == FOCUS_SUB_HF_TOKEN,
+                False,
+                12.0,
+                10.0,
+                masked=True,
+            )
+            self._draw_button(
+                self.r_sub_hf_save, "Save", False, False,
+                self.r_sub_hf_save.contains(self.mouse_x, self.mouse_y),
+            )
+            if has_tok and self.r_sub_hf_clear.w > 0.0:
+                self._draw_button(
+                    self.r_sub_hf_clear, "Clear", False, False,
+                    self.r_sub_hf_clear.contains(self.mouse_x, self.mouse_y),
+                )
+            cur_y += 44.0
+        elif not sub_avail:
+            self.core.lib.tdvd_canvas_rounded_rect(
+                self.ctx, ix, cur_y + 4.0, iw, 34.0, 6.0, 0,
+                1.0, 0.77, 0.0, 0.10, 1.0, 1.0, 0.77, 0.0, 0.45
+            )
+            self._draw_text(
+                "Automatic subtitling isn't installed. Re-run ./install --with-subtitles to enable it.",
+                ix + 10.0, cur_y + 21.0, iw - 20.0, 1, 12.0, False, False,
+                (1.0, 0.91, 0.66, 1.0), ALIGN_LEFT, vcenter=True,
+            )
+            cur_y += 44.0
+
+        display_err = self.local_sub_err or sub_st["error_msg"]
+        show_err = (st == SUB_ERROR and (not sub_st["disc_id"] or sub_st["disc_id"] == self.sub_modal_disc_id))
+        if active or just_finished or show_err or display_err:
+            pbox_h = b.y + b.h - 66.0 - cur_y
+            s_text = sub_st["stage_msg"] or ("Error" if self.local_sub_err else "Generating subtitles...")
+            is_err = (st == SUB_ERROR) or bool(self.local_sub_err)
+            self._draw_log_progress_box(
+                ix, cur_y, iw, pbox_h,
+                s_text=s_text,
+                is_err=is_err,
+                elapsed=sub_st["elapsed_sec"],
+                progress_pct=sub_st["progress_pct"],
+                display_err=display_err,
+                err_lines=1,
+                log_concat="\n".join(sub_st["logs"]),
+                log_scroll=self.sub_log_scroll_offset,
+                copy_btn=self.r_sub_copy_log,
+                copied=self.copy_sub_log_feedback_ms != 0,
+            )
+
+        if active:
+            self._draw_button(
+                self.r_sub_cancel, "Cancel", False, True,
+                self.r_sub_cancel.contains(self.mouse_x, self.mouse_y),
+            )
+        self._draw_button(
+            self.r_sub_done, "Hide" if active else "Close", False, False,
+            self.r_sub_done.contains(self.mouse_x, self.mouse_y),
+        )
+        if show_form:
+            has_en = any(e.get("id") == "auto_en" for e in existing_subs)
+            start_lbl = "Regenerate English" if (self.sub_mode == "english" and has_en) else "Generate Subtitles"
+            self._draw_button(
+                self.r_sub_start, start_lbl, True, False,
+                self.r_sub_start.contains(self.mouse_x, self.mouse_y),
+            )
+
     def render_if_needed(
         self,
         win_w: int,
@@ -1996,6 +2548,15 @@ class TinyDVDDesktopUI:
             self.dirty = True
         self.last_import_state = imp_state
 
+        sub_st = self._read_subtitle_snapshot()
+        sub_state = sub_st["state"]
+        sub_active = sub_st["active"]
+        self.last_sub_active = sub_active
+        if self.last_sub_state != SUB_DONE and sub_state == SUB_DONE:
+            self.sync_catalog_snapshot()
+            self.dirty = True
+        self.last_sub_state = sub_state
+
         if import_changed_event.is_set():
             import_changed_event.clear()
             self.dirty = True
@@ -2009,12 +2570,15 @@ class TinyDVDDesktopUI:
             self.sync_catalog_snapshot()
             self.dirty = True
 
-        if imp_active and (now - self.last_tick_ms >= 250):
+        if (imp_active or sub_active) and (now - self.last_tick_ms >= 250):
             self.last_tick_ms = now
             self.dirty = True
 
         if self.copy_log_feedback_ms != 0 and (now - self.copy_log_feedback_ms >= 1500):
             self.copy_log_feedback_ms = 0
+            self.dirty = True
+        if self.copy_sub_log_feedback_ms != 0 and (now - self.copy_sub_log_feedback_ms >= 1500):
+            self.copy_sub_log_feedback_ms = 0
             self.dirty = True
 
         if (
@@ -2043,6 +2607,7 @@ class TinyDVDDesktopUI:
             and not self.remote_open
             and not self.shortcuts_open
             and not self.import_modal_open
+            and not self.sub_modal_open
         ):
             return
 
@@ -2060,6 +2625,8 @@ class TinyDVDDesktopUI:
                 self._render_player_hud(win_w, win_h, current_movie_title, hud_visible)
             if self.import_modal_open:
                 self._render_import_modal(win_w, win_h)
+            if self.sub_modal_open:
+                self._render_subtitles_modal(win_w, win_h)
             self.core.lib.tdvd_canvas_end(self.ctx)
         self.dirty = False
 
@@ -2079,6 +2646,7 @@ class TinyDVDDesktopUI:
             (self.r_hud_play_pause, "play_pause", b"toggle_pause"),
             (self.r_hud_prev_chap, "prev_chap", b"prev_chapter"),
             (self.r_hud_next_chap, "next_chap", b"next_chapter"),
+            (self.r_hud_skip, "skip", b"skip"),
             (self.r_hud_menu, "menu", b"menu"),
             (self.r_hud_esc, "esc", b"escape"),
             (self.r_hud_subs, "subs", b"cycle_subs"),
@@ -2112,7 +2680,8 @@ class TinyDVDDesktopUI:
                         return True, "", "", False
                 self.dragging_tf = False
 
-            if (not in_player_view) and (not self.import_modal_open):
+            modal_open = self.import_modal_open or self.sub_modal_open
+            if (not in_player_view) and (not modal_open):
                 new_hov = -1
                 if self.mouse_y >= 72:
                     for i, (rect, _cat_idx) in enumerate(self.card_hits):
@@ -2124,7 +2693,7 @@ class TinyDVDDesktopUI:
                 self.dirty = True
                 return True, "", "", False
 
-            if in_player_view and not self.import_modal_open:
+            if in_player_view and not modal_open:
                 bars_visible = self.last_hud_visible or self.playback_paused or self.shortcuts_open
                 over_chrome = self.is_point_over_player_chrome(
                     float(self.mouse_x), float(self.mouse_y), win_w, win_h, bars_visible
@@ -2138,9 +2707,9 @@ class TinyDVDDesktopUI:
                     self.dirty = True
                 return False, "", "", False
 
-            if self.import_modal_open:
+            if modal_open:
                 self.dirty = True
-            return self.import_modal_open, "", "", False
+            return modal_open, "", "", False
 
         if etype == EVT_MOUSE_UP and ev.button == SDL_BUTTON_LEFT:
             if self.dragging_tf:
@@ -2159,6 +2728,10 @@ class TinyDVDDesktopUI:
         if etype == EVT_MOUSE_WHEEL:
             if self.import_modal_open:
                 self.log_scroll_offset = max(0.0, self.log_scroll_offset + ev.wheel_y * 20.0)
+                self.dirty = True
+                return True, "", "", False
+            if self.sub_modal_open:
+                self.sub_log_scroll_offset = max(0.0, self.sub_log_scroll_offset + ev.wheel_y * 20.0)
                 self.dirty = True
                 return True, "", "", False
             if not in_player_view:
@@ -2228,6 +2801,66 @@ class TinyDVDDesktopUI:
                         return True, "", "", False
                     if self.r_modal_start.contains(mx, my):
                         self.start_import_from_modal("replace" if self.import_conflict else "")
+                        return True, "", "", False
+
+                self.focus = FOCUS_NONE
+                self.dirty = True
+                return True, "", "", False
+
+            if self.sub_modal_open:
+                sub = self._read_subtitle_snapshot()
+                sub_active = sub["active"]
+                just_finished = self._is_sub_just_finished(sub)
+                sub_avail = tinydvd_subtitles.is_available()
+                show_form = (not sub_active) and (not just_finished) and sub_avail
+
+                if (
+                    (not self.r_sub_box.contains(mx, my))
+                    or self.r_sub_close.contains(mx, my)
+                    or self.r_sub_done.contains(mx, my)
+                ):
+                    self.close_subtitles_modal()
+                    return True, "", "", False
+
+                if self.r_sub_copy_log.contains(mx, my):
+                    self.copy_sub_log_to_clipboard()
+                    return True, "", "", False
+
+                if sub_active and self.r_sub_cancel.contains(mx, my):
+                    self.lib.cancel_subtitles()
+                    self.dirty = True
+                    return True, "", "", False
+
+                if show_form:
+                    if self.r_sub_hf_token.contains(mx, my):
+                        self._handle_textfield_mouse_down(FOCUS_SUB_HF_TOKEN, ev.x, ev.clicks, ev.keymod)
+                        return True, "", "", False
+                    if self.r_sub_hf_save.contains(mx, my):
+                        self._save_hf_token_from_field()
+                        return True, "", "", False
+                    if self.r_sub_hf_clear.w > 0.0 and self.r_sub_hf_clear.contains(mx, my):
+                        self._save_hf_token_from_field(clear_if_empty=True)
+                        return True, "", "", False
+                    for entry, r in self.r_sub_regen_hits:
+                        if r.contains(mx, my):
+                            self.start_subtitles_from_modal(
+                                mode=str(entry.get("mode") or self.sub_mode),
+                                model=self.sub_model,
+                                replace_id=str(entry.get("id") or ""),
+                            )
+                            return True, "", "", False
+                    for mode_val, r in self.r_sub_modes:
+                        if r.contains(mx, my):
+                            self.sub_mode = mode_val
+                            self.dirty = True
+                            return True, "", "", False
+                    for model_val, r in self.r_sub_models:
+                        if r.contains(mx, my):
+                            self.sub_model = model_val
+                            self.dirty = True
+                            return True, "", "", False
+                    if self.r_sub_start.contains(mx, my):
+                        self.start_subtitles_from_modal()
                         return True, "", "", False
 
                 self.focus = FOCUS_NONE
@@ -2314,6 +2947,10 @@ class TinyDVDDesktopUI:
 
             self.focus = FOCUS_NONE
             if my >= 72.0:
+                for rect, cat_idx in self.card_sub_hits:
+                    if rect.contains(mx, my):
+                        self.open_subtitles_modal(self.items_snapshot[cat_idx])
+                        return True, "", "", False
                 for rect, cat_idx in self.card_hits:
                     if rect.contains(mx, my):
                         it = self.items_snapshot[cat_idx]
@@ -2334,7 +2971,8 @@ class TinyDVDDesktopUI:
                     self.sync_catalog_snapshot()
                 self.dirty = True
                 return True, "", "", False
-            if in_player_view and not self.import_modal_open:
+            modal_open = self.import_modal_open or self.sub_modal_open
+            if in_player_view and not modal_open:
                 if txt == "?":
                     self.shortcuts_open = not self.shortcuts_open
                     if win_w > 0 and win_h > 0:
@@ -2344,11 +2982,11 @@ class TinyDVDDesktopUI:
                 return False, "", "", False
             if ev.keymod & KMOD_GUI:
                 return True, "", "", False
-            if (not in_player_view) and (not self.import_modal_open) and txt == "/":
+            if (not in_player_view) and (not modal_open) and txt == "/":
                 self.focus = FOCUS_SEARCH
                 self.dirty = True
                 return True, "", "", False
-            return self.import_modal_open, "", "", False
+            return modal_open, "", "", False
 
         if etype == EVT_KEYDOWN:
             sym = ev.keysym
@@ -2366,13 +3004,17 @@ class TinyDVDDesktopUI:
             is_f = (sym == SDLK_f) or (sc == SDL_SCANCODE_F)
             is_u = (sym == SDLK_u) or (sc == SDL_SCANCODE_U)
 
+            modal_open = self.import_modal_open or self.sub_modal_open
             tf = self._active_textfield(in_player_view)
             if accel and not tf:
-                if (not in_player_view) and (not self.import_modal_open) and (is_v or is_a):
+                if (not in_player_view) and (not modal_open) and (is_v or is_a):
                     self.focus = FOCUS_SEARCH
                     tf = self.tf_search
                 elif self.import_modal_open and is_c:
                     self.copy_import_log_to_clipboard()
+                    return True, "", "", False
+                elif self.sub_modal_open and is_c:
+                    self.copy_sub_log_to_clipboard()
                     return True, "", "", False
 
             if tf:
@@ -2403,7 +3045,7 @@ class TinyDVDDesktopUI:
                             self.sync_catalog_snapshot()
                         self.dirty = True
                     return True, "", "", False
-                if accel and is_f and (not self.import_modal_open) and (not in_player_view):
+                if accel and is_f and (not self.import_modal_open) and (not self.sub_modal_open) and (not in_player_view):
                     self.focus = FOCUS_SEARCH
                     self.tf_search.select_all()
                     self.dirty = True
@@ -2461,6 +3103,10 @@ class TinyDVDDesktopUI:
                     self.dirty = True
                     return True, "", "", False
                 if sym in (SDLK_RETURN, SDLK_KP_ENTER):
+                    if self.sub_modal_open and self.focus == FOCUS_SUB_HF_TOKEN:
+                        self._save_hf_token_from_field()
+                        self.focus = FOCUS_NONE
+                        return True, "", "", False
                     if self.import_modal_open:
                         # Replacing takes a click on Replace, never just Enter
                         if not self.import_conflict:
@@ -2475,7 +3121,9 @@ class TinyDVDDesktopUI:
                         return True, it.path, it.title, False
                     return True, "", "", False
                 if sym == SDLK_ESCAPE:
-                    if self.import_modal_open:
+                    if self.sub_modal_open:
+                        self.close_subtitles_modal()
+                    elif self.import_modal_open:
                         self.close_import_modal()
                     elif self.focus == FOCUS_SEARCH and self.tf_search.text:
                         self.tf_search.set_text("")
@@ -2494,6 +3142,11 @@ class TinyDVDDesktopUI:
                 elif sym == SDLK_TAB:
                     self.focus = FOCUS_MODAL_SOURCE
                     self.dirty = True
+                return True, "", "", False
+
+            if self.sub_modal_open:
+                if sym == SDLK_ESCAPE:
+                    self.close_subtitles_modal()
                 return True, "", "", False
 
             if not in_player_view:
@@ -2549,6 +3202,7 @@ def run_desktop_app(core: TinyDVDCore, dvd_path: str, start_fullscreen: bool) ->
         dvd_path,
         on_catalog_change=catalog_changed_event.set,
         on_import_change=import_changed_event.set,
+        on_subtitle_change=import_changed_event.set,
     )
     is_library, init_items, target_path = lib.get_snapshot()
 
@@ -2703,7 +3357,13 @@ def run_desktop_app(core: TinyDVDCore, dvd_path: str, start_fullscreen: bool) ->
                     ctx, ctypes.byref(pos_c), ctypes.byref(dur_c), ctypes.byref(paused_c)
                 )
                 muted_now = bool(core.lib.tdvd_desktop_is_muted(ctx))
-                bars_visible = cursor_visible or bool(paused_c.value) or ui.shortcuts_open or ui.import_modal_open
+                bars_visible = (
+                    cursor_visible
+                    or bool(paused_c.value)
+                    or ui.shortcuts_open
+                    or ui.import_modal_open
+                    or ui.sub_modal_open
+                )
                 ui.update_playback_state(
                     pos_c.value,
                     dur_c.value,
@@ -2719,6 +3379,7 @@ def run_desktop_app(core: TinyDVDCore, dvd_path: str, start_fullscreen: bool) ->
             keep_cursor = (
                 (not in_player_view)
                 or ui.import_modal_open
+                or ui.sub_modal_open
                 or ui.shortcuts_open
                 or ui.playback_paused
                 or ui.is_point_over_player_chrome(
@@ -2739,7 +3400,13 @@ def run_desktop_app(core: TinyDVDCore, dvd_path: str, start_fullscreen: bool) ->
                 catalog_changed_event.clear()
                 ui.mark_dirty()
 
-            bars_visible = cursor_visible or ui.playback_paused or ui.shortcuts_open or ui.import_modal_open
+            bars_visible = (
+                cursor_visible
+                or ui.playback_paused
+                or ui.shortcuts_open
+                or ui.import_modal_open
+                or ui.sub_modal_open
+            )
             ui.render_if_needed(
                 win_w,
                 win_h,

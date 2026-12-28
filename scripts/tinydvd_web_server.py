@@ -36,6 +36,7 @@ import uuid
 from tinydvd_core import TDVD_VM_JSON_CB, TinyDVDCore
 import tinydvd_archive
 import tinydvd_mp4
+import tinydvd_subtitles
 from tinydvd_library import TinyDVDLibrary, disc_id_for_path, sanitize_id
 
 
@@ -47,6 +48,8 @@ MAX_REQUEST_BODY = 64 * 1024
 WS_SEND_TIMEOUT_SEC = 2
 # A disc's video and audio files: NAME_VIDEO.mp4, NAME_AUDIO_1.mp4, ...
 MEDIA_NAME_RE = re.compile(r"^[A-Za-z0-9_]+_(?:VIDEO|AUDIO_[0-9]+)\.mp4$")
+# Automatic subtitle WebVTT files: VTS_01_SUB_auto_en.vtt, ...
+SUB_NAME_RE = re.compile(r"^VTS_[0-9]{2}_SUB_auto_[a-z0-9_]+\.vtt$", re.IGNORECASE)
 
 AUTH_COOKIE = "tinydvd_auth"
 AUTH_LIFETIME_SEC = 30 * 24 * 3600
@@ -278,6 +281,8 @@ class WebSession:
         self.cached_highlight: str | None = None
         self.cached_domain_state: str | None = None
         self.cached_audio_track: str | None = None
+        self.cached_subtitle_track: str | None = None
+        self.disc_stat: tuple[int, int] | None = self._stat_disc(disc_path)
         self.client_log_count = 0
 
         self._cb_ref = TDVD_VM_JSON_CB(self._on_vm_json)
@@ -286,6 +291,16 @@ class WebSession:
             self.vm_handle = self._create_vm(disc_path, disc_id)
             if not self.vm_handle:
                 raise RuntimeError(f"Failed to start DVD VM session for {disc_path}")
+
+    @staticmethod
+    def _stat_disc(disc_path: str) -> tuple[int, int] | None:
+        if not disc_path:
+            return None
+        try:
+            st = os.stat(disc_path)
+            return (st.st_mtime_ns, st.st_size)
+        except OSError:
+            return None
 
     def _create_vm(self, disc_path: str, disc_id: str):
         return self.core.lib.tdvd_vm_session_create(
@@ -310,6 +325,7 @@ class WebSession:
                 self.cached_seek = None
                 self.cached_pause = None
                 self.cached_highlight = None
+                self.cached_subtitle_track = None
             elif mtype == "seek":
                 self.cached_seek = msg
             elif mtype == "pause":
@@ -320,6 +336,8 @@ class WebSession:
                 self.cached_domain_state = msg
             elif mtype == "audio_track":
                 self.cached_audio_track = msg
+            elif mtype == "subtitle_track":
+                self.cached_subtitle_track = msg
 
         self.broadcast(msg)
 
@@ -353,6 +371,7 @@ class WebSession:
                 self.cached_highlight,
                 self.cached_domain_state,
                 self.cached_audio_track,
+                self.cached_subtitle_track,
             ):
                 if m:
                     replay.append(m)
@@ -381,11 +400,13 @@ class WebSession:
     def switch_movie(self, disc_path: str, disc_id: str, disc_title: str) -> bool:
         with self.lock:
             self.last_active_time = time.time()
-            if disc_path == self.disc_path and disc_id == self.disc_id:
+            cur_stat = self._stat_disc(disc_path)
+            if disc_path == self.disc_path and disc_id == self.disc_id and cur_stat == self.disc_stat:
                 return True
             self.disc_path = disc_path
             self.disc_id = disc_id
             self.disc_title = disc_title
+            self.disc_stat = cur_stat
             with self.state_lock:
                 self.cached_load = None
                 self.cached_seek = None
@@ -393,6 +414,7 @@ class WebSession:
                 self.cached_highlight = None
                 self.cached_domain_state = None
                 self.cached_audio_track = None
+                self.cached_subtitle_track = None
             if not self.vm_handle:
                 # First movie picked in this session
                 self.vm_handle = self._create_vm(disc_path, disc_id)
@@ -643,6 +665,7 @@ class TinyDVDRequestHandler(BaseHTTPRequestHandler):
                 "/api/library": self._get_library,
                 "/api/library/events": self._handle_sse,
                 "/api/import/status": self._get_import_status,
+                "/api/subtitles/status": self._get_subtitle_status,
             }.get(path)
             if path in HTML_ROUTES or path.startswith("/player"):
                 self._send_bytes(200, "OK", "text/html; charset=utf-8", INDEX_HTML_BYTES,
@@ -667,6 +690,9 @@ class TinyDVDRequestHandler(BaseHTTPRequestHandler):
                 "/api/play": self._post_play,
                 "/api/import/start": self._post_import_start,
                 "/api/import/cancel": self._post_import_cancel,
+                "/api/subtitles/start": self._post_subtitle_start,
+                "/api/subtitles/cancel": self._post_subtitle_cancel,
+                "/api/subtitles/settings": self._post_subtitle_settings,
             }.get(path)
             if handler:
                 handler(app, self._json_body(body))
@@ -722,6 +748,10 @@ class TinyDVDRequestHandler(BaseHTTPRequestHandler):
         self._send_json(200, "OK", {
             "is_directory": is_dir,
             "import_enabled": app.allow_import,
+            "subtitles_available": tinydvd_subtitles.is_available(),
+            "hf_token_configured": tinydvd_subtitles.has_hf_token(),
+            "subtitle_models": list(tinydvd_subtitles.SUPPORTED_MODELS),
+            "subtitle_prefs": tinydvd_subtitles.load_preferences(),
             "items": [it.to_api_dict() for it in items],
         })
 
@@ -766,6 +796,49 @@ class TinyDVDRequestHandler(BaseHTTPRequestHandler):
         app.library.cancel_import()
         self._send_json(200, "OK", {"status": "cancelling"})
 
+    def _get_subtitle_status(self, app: "TinyDVDWebServer") -> None:
+        st = app.library.get_subtitle_status()
+        st.pop("state_code", None)
+        st["enabled"] = bool(app.allow_import)
+        if not app.allow_import:
+            st["state"] = "idle"
+            st["active"] = False
+            st["logs"] = []
+        self._send_json(200, "OK", st)
+
+    def _post_subtitle_start(self, app: "TinyDVDWebServer", body: dict) -> None:
+        if not app.allow_import:
+            self._send_json(403, "Forbidden", {"status": "error", "error": "Web import is turned off on this server"})
+            return
+        disc_id = sanitize_id(str(body.get("disc") or ""))
+        mode = str(body.get("mode") or "")
+        model = str(body.get("model") or "")
+        replace_id = str(body.get("replace_id") or "")
+        ok, err = app.library.start_subtitles(disc_id, mode=mode, model=model, replace_id=replace_id)
+        if ok:
+            self._send_json(200, "OK", {"status": "started"})
+        else:
+            status_code = 404 if err == "Movie not found." else 409
+            reason = "Not Found" if status_code == 404 else "Conflict"
+            self._send_json(status_code, reason, {"status": "error", "error": err or "Could not start subtitle generation"})
+
+    def _post_subtitle_cancel(self, app: "TinyDVDWebServer", _body: dict) -> None:
+        if not app.allow_import:
+            self._send_json(403, "Forbidden", {"status": "error", "error": "Web import is turned off on this server"})
+            return
+        app.library.cancel_subtitles()
+        self._send_json(200, "OK", {"status": "cancelling"})
+
+    def _post_subtitle_settings(self, app: "TinyDVDWebServer", body: dict) -> None:
+        if not app.allow_import:
+            self._send_json(403, "Forbidden", {"status": "error", "error": "Web import is turned off on this server"})
+            return
+        tinydvd_subtitles.save_hf_token(str(body.get("hf_token") or ""))
+        self._send_json(200, "OK", {
+            "status": "ok",
+            "hf_token_configured": tinydvd_subtitles.has_hf_token(),
+        })
+
     def _post_play(self, app: "TinyDVDWebServer", body: dict) -> None:
         disc_id = sanitize_id(str(body.get("disc") or ""))
         item = app.library.find_by_id(disc_id)
@@ -799,12 +872,21 @@ class TinyDVDRequestHandler(BaseHTTPRequestHandler):
             self._send_error_text(404, "Thumbnail Not Found")
 
     def _get_media(self, app: "TinyDVDWebServer", path: str, qs: dict) -> None:
-        """/api/media/NAME.m3u8 (HLS playlists) and /api/media/NAME.mp4 (their byte ranges)."""
+        """/api/media/NAME.m3u8 (HLS playlists), /api/media/NAME.mp4, and automatic .vtt subtitles."""
         base_name, ext = os.path.splitext(path[len("/api/media/"):])
+        disc_id = sanitize_id(qs.get("disc", [""])[0])
+        if ext.lower() == ".vtt" and SUB_NAME_RE.fullmatch(base_name + ext):
+            disc_path = app._disc_path(disc_id)
+            data = tinydvd_archive.read_member(disc_path, base_name + ext, tinydvd_archive.MAX_THUMBNAIL_BYTES)
+            if data is None:
+                self._send_error_text(404, "Subtitle Track Not Found")
+                return
+            self._send_bytes(200, "OK", "text/vtt; charset=utf-8", data,
+                             extra_headers={"Cache-Control": "no-cache"})
+            return
         if not MEDIA_NAME_RE.fullmatch(base_name + ".mp4") or ext not in (".mp4", ".m3u8"):
             self._send_error_text(400, "Invalid Media Name")
             return
-        disc_id = sanitize_id(qs.get("disc", [""])[0])
         if ext == ".m3u8":
             body = app.playlist(disc_id, base_name, qs.get("part", [""])[0])
             if not body:

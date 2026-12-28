@@ -3,9 +3,12 @@
 #include "mvob_parser.h"
 #include "tdvd_archive.h"
 #include "spu_png.h"
+#include <ctype.h>
+#include <dirent.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <unistd.h>
@@ -38,6 +41,7 @@ typedef enum {
     ACT_SEEK_ABS,
     ACT_NEXT_CHAPTER,
     ACT_PREV_CHAPTER,
+    ACT_SKIP,
     ACT_CYCLE_SUBS,
     ACT_CYCLE_AUDIO
 } user_action_type_t;
@@ -85,6 +89,13 @@ struct dvd_vm_bridge {
     /* Line 21 closed captions shown (they're in the video, not a DVD
      * subpicture stream, so no SPRM says so) */
     bool     line21_on;
+
+    /* Automatic WebVTT subtitle tracks discovered for the current title */
+    int      auto_sub_count;
+    char     auto_sub_names[16][128];
+    char     auto_sub_langs[16][16];
+    int      auto_sub_idx;           /* 1..auto_sub_count, or 0 if none */
+    char     auto_sub_lang_pref[16]; /* remembered across menu/title hops */
 
     /* Resume state for CallSS / RSM */
     bool     rsm_valid;
@@ -180,6 +191,7 @@ static bool fast_test_mode(void) {
 
 /* VOBU clock vs. player backend synchronization */
 #define MAX_AUDIO_FILES 8 /* DVDs have at most 8 audio streams */
+#define MAX_AUTO_SUBS 16
 #define PLAYER_NOT_READY_HOLD_LIMIT_NANOS 10000000000ULL /* max wait without any progress
                                                           * for a load/seek/buffer to complete */
 #define PLAYER_LAG_TOLERANCE_NANOS         1000000000ULL /* player may trail the VOBU end by this much */
@@ -411,6 +423,14 @@ static void vm_exec_system_set(dvd_vm_bridge_t *b, uint8_t sys_op, bool imm, con
             }
             if (s_byte & 0x80) {
                 b->sprm[2] = s_byte & 0x7F;
+                if (b->sprm[2] & 0x40) {
+                    b->line21_on = false;
+                    b->auto_sub_idx = 0;
+                    b->auto_sub_lang_pref[0] = '\0';
+                    if (b->player && b->domain == DVD_DOMAIN_VTSTT) {
+                        player_adapter_set_subtitle_track(b->player, 0);
+                    }
+                }
                 if (b->domain == DVD_DOMAIN_VTSTT && b->current_pgc) {
                     apply_pgc_clut_and_streams(b, b->current_pgc);
                 }
@@ -850,6 +870,98 @@ static bool resolve_video_subfile(dvd_vm_bridge_t *b, const char *filename, char
     return false;
 }
 
+static bool parse_auto_sub_name(const char *filename, const char *base,
+                                char *out_lang, size_t out_len) {
+    if (!filename || !base || !base[0] || !out_lang || out_len < 2) return false;
+    char prefix[64];
+    snprintf(prefix, sizeof(prefix), "%s_SUB_auto_", base);
+    size_t plen = strlen(prefix);
+    size_t flen = strlen(filename);
+    if (flen <= plen + 4) return false;
+    if (strncasecmp(filename, prefix, plen) != 0) return false;
+    if (strcasecmp(filename + flen - 4, ".vtt") != 0) return false;
+    size_t l_len = flen - plen - 4;
+    if (l_len == 0 || l_len >= out_len) return false;
+    for (size_t i = 0; i < l_len; i++) {
+        unsigned char ch = (unsigned char)filename[plen + i];
+        if (!isalnum(ch) && ch != '_') return false;
+        out_lang[i] = (char)tolower(ch);
+    }
+    out_lang[l_len] = '\0';
+    return true;
+}
+
+static void add_auto_sub_candidate(const char *base, const char *name,
+                                   char cand_names[MAX_AUTO_SUBS][128], int *cand_count) {
+    char lang[16];
+    if (*cand_count >= MAX_AUTO_SUBS) return;
+    if (!parse_auto_sub_name(name, base, lang, sizeof(lang))) return;
+    for (int i = 0; i < *cand_count; i++) {
+        if (strcasecmp(cand_names[i], name) == 0) return;
+    }
+    snprintf(cand_names[*cand_count], sizeof(cand_names[0]), "%s", name);
+    (*cand_count)++;
+}
+
+static int cmp_sub_name(const void *a, const void *b) {
+    return strcasecmp((const char *)a, (const char *)b);
+}
+
+static int discover_auto_subtitles(dvd_vm_bridge_t *b, const char *base,
+                                   char sub_path_store[MAX_AUTO_SUBS][1024],
+                                   const char *sub_paths[MAX_AUTO_SUBS],
+                                   const char *sub_names[MAX_AUTO_SUBS]) {
+    b->auto_sub_count = 0;
+    b->auto_sub_idx = 0;
+    if (!b || b->domain != DVD_DOMAIN_VTSTT || !base || !base[0]) return 0;
+
+    char cand_names[MAX_AUTO_SUBS][128];
+    int cand_count = 0;
+
+    if (b->archive) {
+        size_t n = tdvd_archive_entry_count(b->archive);
+        for (size_t i = 0; i < n; i++) {
+            const char *ename = tdvd_archive_entry_name(b->archive, i);
+            add_auto_sub_candidate(base, ename, cand_names, &cand_count);
+        }
+    } else if (b->dvd_path) {
+        const char *dirs[2];
+        char vdir[1024];
+        snprintf(vdir, sizeof(vdir), "%s/VIDEO_TS", b->dvd_path);
+        dirs[0] = b->dvd_path;
+        dirs[1] = vdir;
+        for (int di = 0; di < 2; di++) {
+            DIR *dp = opendir(dirs[di]);
+            if (!dp) continue;
+            struct dirent *de;
+            while ((de = readdir(dp)) != NULL) {
+                add_auto_sub_candidate(base, de->d_name, cand_names, &cand_count);
+            }
+            closedir(dp);
+        }
+    }
+
+    if (cand_count > 1) {
+        qsort(cand_names, (size_t)cand_count, sizeof(cand_names[0]), cmp_sub_name);
+    }
+
+    int count = 0;
+    for (int i = 0; i < cand_count && count < MAX_AUTO_SUBS; i++) {
+        if (!resolve_video_subfile(b, cand_names[i], sub_path_store[count], sizeof(sub_path_store[0]))) {
+            continue;
+        }
+        char lang[16] = {0};
+        parse_auto_sub_name(cand_names[i], base, lang, sizeof(lang));
+        snprintf(b->auto_sub_names[count], sizeof(b->auto_sub_names[0]), "%s", cand_names[i]);
+        snprintf(b->auto_sub_langs[count], sizeof(b->auto_sub_langs[0]), "%s", lang);
+        sub_paths[count] = sub_path_store[count];
+        sub_names[count] = b->auto_sub_names[count];
+        count++;
+    }
+    b->auto_sub_count = count;
+    return count;
+}
+
 static void ensure_domain_indexed(dvd_vm_bridge_t *b) {
     if (!b || (b->domain != DVD_DOMAIN_VMGM && b->domain != DVD_DOMAIN_VTSM && b->domain != DVD_DOMAIN_VTSTT)) {
         return;
@@ -974,15 +1086,39 @@ static void ensure_domain_indexed(dvd_vm_bridge_t *b) {
         audio_count++;
     }
 
+    char sub_store[MAX_AUTO_SUBS][1024];
+    const char *sub_paths[MAX_AUTO_SUBS];
+    const char *sub_names[MAX_AUTO_SUBS];
+    int sub_count = discover_auto_subtitles(b, base, sub_store, sub_paths, sub_names);
+
     snprintf(b->loaded_video_path, sizeof(b->loaded_video_path), "%s", video_full);
     snprintf(b->current_video_name, sizeof(b->current_video_name), "%s", video_name);
     b->expected_next_pts_nanos = -1;
     if (b->player) {
-        fprintf(stderr, "[dvd_vm] Loading %s (%d audio track%s)\n", video_name, audio_count,
-                audio_count == 1 ? "" : "s");
-        player_adapter_load_file(b->player, video_full, video_name, audio_paths, audio_count);
+        fprintf(stderr, "[dvd_vm] Loading %s (%d audio track%s, %d auto subtitle%s)\n",
+                video_name, audio_count, audio_count == 1 ? "" : "s",
+                sub_count, sub_count == 1 ? "" : "s");
+        player_adapter_load_file(b->player, video_full, video_name,
+                                 audio_paths, audio_count,
+                                 sub_paths, sub_names, sub_count);
         if (b->domain == DVD_DOMAIN_VTSTT) {
             player_adapter_set_audio_track(b->player, (int)(b->sprm[1] & 0x0F) + 1);
+            int restored_sid = 0;
+            if (b->auto_sub_lang_pref[0]) {
+                for (int i = 0; i < b->auto_sub_count; i++) {
+                    if (strcasecmp(b->auto_sub_langs[i], b->auto_sub_lang_pref) == 0) {
+                        b->auto_sub_idx = i + 1;
+                        restored_sid = b->auto_sub_idx;
+                        break;
+                    }
+                }
+            } else if (b->line21_on) {
+                restored_sid = PLAYER_SUB_LINE21;
+            }
+            player_adapter_set_subtitle_track(b->player, restored_sid);
+        } else {
+            b->auto_sub_idx = 0;
+            player_adapter_set_subtitle_track(b->player, 0);
         }
     }
     if (b->event_cb) {
@@ -1399,6 +1535,55 @@ static bool vm_step_chapter(dvd_vm_bridge_t *b, int delta_chap) {
     return true;
 }
 
+static bool vm_skip_to_end(dvd_vm_bridge_t *b) {
+    if (!b || !b->current_pgc || b->current_pgc->nr_of_cells == 0) {
+        return false;
+    }
+    if (b->has_active_hli && b->active_hli.hl_gi.btn_ns > 0) {
+        return false;
+    }
+
+    dvd_pgc_t *pgc = b->current_pgc;
+    int last_cell = pgc->nr_of_cells;
+    const dvd_cell_playback_t *cell = &pgc->cell_playback[last_cell - 1];
+    const dvd_cell_position_t *pos = &pgc->cell_position[last_cell - 1];
+    size_t last_vobu = 0;
+    size_t last_cell_vobus = 0;
+    bool has_last_vobu = false;
+    for (size_t i = 0; i < b->vobu_count; i++) {
+        if (cell_contains_vobu(cell, pos, &b->vobu_index[i])) {
+            last_vobu = i;
+            last_cell_vobus++;
+            has_last_vobu = true;
+        }
+    }
+
+    uint8_t still_time = cell->still_time;
+    if (!has_last_vobu ||
+        (b->cell_nr == last_cell && b->current_vobu_idx == last_vobu) ||
+        (still_time > 0 && still_time != 0xFF && last_cell_vobus <= 1)) {
+        b->cell_nr = pgc->nr_of_cells + 1;
+        b->seek_target_vobu_idx = -1;
+        b->expected_next_pts_nanos = -1;
+        b->user_paused = false;
+    } else {
+        b->cell_nr = last_cell;
+        b->seek_target_vobu_idx = (int64_t)last_vobu;
+        b->current_vobu_idx = last_vobu;
+        b->expected_next_pts_nanos = -1;
+        b->user_paused = false;
+        int total_chaps = 1;
+        b->sprm[7] = (uint16_t)get_chapter_for_cell(pgc, last_cell, &total_chaps);
+    }
+
+    if (b->spu) {
+        spu_compositor_clear(b->spu);
+    }
+    emit_highlight_event(b);
+    vm_osd_message(b, "Skipping to end of track...");
+    return true;
+}
+
 static const char *iso639_name(uint16_t lang_code, char *code_out) {
     char c1 = (char)((lang_code >> 8) & 0xFF);
     char c2 = (char)(lang_code & 0xFF);
@@ -1421,6 +1606,28 @@ static const char *iso639_name(uint16_t lang_code, char *code_out) {
     return "Track";
 }
 
+const char *dvd_vm_lang_name(const char *code) {
+    if (!code || !code[0]) return "Unknown";
+    static const struct { const char *code; const char *name; } map[] = {
+        {"ar", "Arabic"}, {"bg", "Bulgarian"}, {"bn", "Bengali"}, {"ca", "Catalan"},
+        {"cs", "Czech"}, {"da", "Danish"}, {"de", "German"}, {"el", "Greek"},
+        {"en", "English"}, {"es", "Spanish"}, {"et", "Estonian"}, {"fa", "Persian"},
+        {"fi", "Finnish"}, {"fr", "French"}, {"he", "Hebrew"}, {"hi", "Hindi"},
+        {"hr", "Croatian"}, {"hu", "Hungarian"}, {"id", "Indonesian"}, {"is", "Icelandic"},
+        {"it", "Italian"}, {"iw", "Hebrew"}, {"ja", "Japanese"}, {"ko", "Korean"},
+        {"lt", "Lithuanian"}, {"lv", "Latvian"}, {"ms", "Malay"}, {"nl", "Dutch"},
+        {"no", "Norwegian"}, {"pl", "Polish"}, {"pt", "Portuguese"}, {"ro", "Romanian"},
+        {"ru", "Russian"}, {"sk", "Slovak"}, {"sl", "Slovenian"}, {"sr", "Serbian"},
+        {"sv", "Swedish"}, {"th", "Thai"}, {"tl", "Tagalog"}, {"tr", "Turkish"},
+        {"uk", "Ukrainian"}, {"und", "Unknown"}, {"ur", "Urdu"}, {"vi", "Vietnamese"},
+        {"yue", "Cantonese"}, {"zh", "Chinese"},
+    };
+    for (size_t i = 0; i < sizeof(map) / sizeof(map[0]); i++) {
+        if (strcasecmp(code, map[i].code) == 0) return map[i].name;
+    }
+    return code;
+}
+
 /* The subtitle streams a viewer can choose: those the current PGC marks
  * available. Discs often declare more streams than they have (some always
  * declare 32) and rely on this table, as DVD players do. */
@@ -1432,17 +1639,8 @@ static int available_subp_streams(const dvd_vm_bridge_t *b, int nr_subp, int out
     return n;
 }
 
-/* Show or hide the video's line 21 closed captions (the player's caption track) */
-static void set_line21(dvd_vm_bridge_t *b, bool on) {
-    if (b->line21_on == on) return;
-    b->line21_on = on;
-    if (b->player) {
-        player_adapter_set_subtitle_track(b->player, on ? 1 : 0);
-    }
-}
-
 /* Off -> each available subtitle stream -> the line 21 closed captions,
- * when the video has them -> off */
+ * when the video has them -> each automatic subtitle track -> off */
 static void vm_cycle_subtitles(dvd_vm_bridge_t *b) {
     if (!b) return;
     dvd_ifo_t *vtsi = (b->vts_nr >= 1) ? get_vtsi(b, b->vts_nr) : NULL;
@@ -1450,33 +1648,62 @@ static void vm_cycle_subtitles(dvd_vm_bridge_t *b) {
     int avail[32];
     int nr_avail = available_subp_streams(b, nr_subp, avail);
     /* The IFO says whether the video carries line 21 captions. With no
-     * subtitle streams at all, offer them anyway, as before: some discs
-     * have captions without saying so */
-    bool has_line21 = nr_avail == 0;
+     * subtitle streams and no automatic subtitles, offer them anyway, as
+     * before: some discs have captions without saying so */
+    bool has_line21 = (nr_avail == 0 && b->auto_sub_count == 0);
     if (vtsi && vtsi->vtsi_mat) {
         const dvd_video_attr_t *va = (b->domain == DVD_DOMAIN_VTSM) ? &vtsi->vtsi_mat->vtsm_video_attr
                                                                      : &vtsi->vtsi_mat->vts_video_attr;
         if (va->line21_cc) has_line21 = true;
     }
 
-    int next = -1;  /* subtitle stream to show, -1 for none */
+    int next = -1;  /* DVD subtitle stream to show, -1 for none */
     bool line21 = false;
-    if (b->line21_on) {
-        /* Captions -> off */
+    int next_auto = 0;
+
+    if (b->auto_sub_idx > 0) {
+        if (b->auto_sub_idx < b->auto_sub_count) {
+            next_auto = b->auto_sub_idx + 1;
+        }
+        /* else -> Off */
+    } else if (b->line21_on) {
+        if (b->auto_sub_count > 0) {
+            next_auto = 1;
+        }
+        /* else -> Off */
     } else if ((b->sprm[2] & 0x0040) == 0) {
         if (nr_avail > 0) next = avail[0];
-        else line21 = has_line21;
+        else if (has_line21) line21 = true;
+        else if (b->auto_sub_count > 0) next_auto = 1;
     } else {
         int cur = b->sprm[2] & 0x1F;
         for (int i = 0; i < nr_avail; i++) {
             if (avail[i] > cur) { next = avail[i]; break; }
         }
-        if (next < 0) line21 = has_line21;
+        if (next < 0) {
+            if (has_line21) line21 = true;
+            else if (b->auto_sub_count > 0) next_auto = 1;
+        }
     }
+
     /* Leaving a stream's number in SPRM 2 with its display flag clear keeps
      * the disc's forced subpictures on that stream */
     b->sprm[2] = (next >= 0) ? (uint16_t)(0x0040 | next) : (uint16_t)(b->sprm[2] & 0x1F);
-    set_line21(b, line21);
+    b->auto_sub_idx = next_auto;
+    if (next_auto > 0) {
+        snprintf(b->auto_sub_lang_pref, sizeof(b->auto_sub_lang_pref), "%s",
+                 b->auto_sub_langs[next_auto - 1]);
+        b->line21_on = false;
+        if (b->player) player_adapter_set_subtitle_track(b->player, next_auto);
+    } else if (line21) {
+        b->auto_sub_lang_pref[0] = '\0';
+        b->line21_on = true;
+        if (b->player) player_adapter_set_subtitle_track(b->player, PLAYER_SUB_LINE21);
+    } else {
+        b->auto_sub_lang_pref[0] = '\0';
+        b->line21_on = false;
+        if (b->player) player_adapter_set_subtitle_track(b->player, 0);
+    }
 
     if (b->spu && b->domain == DVD_DOMAIN_VTSTT) {
         spu_compositor_clear(b->spu);
@@ -1487,7 +1714,11 @@ static void vm_cycle_subtitles(dvd_vm_bridge_t *b) {
     }
 
     char osd[128];
-    if (line21) {
+    if (next_auto > 0) {
+        const char *lc = b->auto_sub_langs[next_auto - 1];
+        snprintf(osd, sizeof(osd), "Closed Captions / Subtitles: Auto - %s (%s)",
+                 dvd_vm_lang_name(lc), lc);
+    } else if (line21) {
         snprintf(osd, sizeof(osd), "Closed Captions / Subtitles: Closed Captions (line 21)");
     } else if (next < 0) {
         snprintf(osd, sizeof(osd), "Closed Captions / Subtitles: Off");
@@ -1672,6 +1903,9 @@ static bool process_pending_user_action(dvd_vm_bridge_t *b) {
     }
     if (act == ACT_PREV_CHAPTER) {
         return vm_step_chapter(b, -1);
+    }
+    if (act == ACT_SKIP) {
+        return vm_skip_to_end(b);
     }
 
     if (!b->has_active_hli || b->active_hli.hl_gi.btn_ns == 0) {
@@ -2366,6 +2600,7 @@ void dvd_vm_bridge_seek_absolute(dvd_vm_bridge_t *b, double seconds) {
 }
 void dvd_vm_bridge_next_chapter(dvd_vm_bridge_t *b)              { queue_action(b, ACT_NEXT_CHAPTER, 0, 0); }
 void dvd_vm_bridge_prev_chapter(dvd_vm_bridge_t *b)              { queue_action(b, ACT_PREV_CHAPTER, 0, 0); }
+void dvd_vm_bridge_skip(dvd_vm_bridge_t *b)                      { queue_action(b, ACT_SKIP, 0, 0); }
 void dvd_vm_bridge_cycle_subtitles(dvd_vm_bridge_t *b)           { queue_action(b, ACT_CYCLE_SUBS, 0, 0); }
 void dvd_vm_bridge_cycle_audio(dvd_vm_bridge_t *b)               { queue_action(b, ACT_CYCLE_AUDIO, 0, 0); }
 

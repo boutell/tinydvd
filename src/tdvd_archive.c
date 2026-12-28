@@ -296,3 +296,12 @@ uint8_t *tdvd_archive_read_entry(const tdvd_archive_t *ar, const char *filename,
 const char *tdvd_archive_path(const tdvd_archive_t *ar) {
     return ar ? ar->archive_path : NULL;
 }
+
+size_t tdvd_archive_entry_count(const tdvd_archive_t *ar) {
+    return ar ? ar->entry_count : 0;
+}
+
+const char *tdvd_archive_entry_name(const tdvd_archive_t *ar, size_t index) {
+    if (!ar || index >= ar->entry_count) return NULL;
+    return ar->entries[index].name;
+}

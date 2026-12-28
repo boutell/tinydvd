@@ -13,12 +13,14 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 
 #include "dvd_vm_bridge.h"
 #include "mpv_controller.h"
 #include "spu_compositor.h"
+#include "tdvd_archive.h"
 
 #define EXPECT(cond, ...) do { \
     if (!(cond)) { \
@@ -234,6 +236,131 @@ int main(int argc, char **argv) {
     spu_compositor_destroy(spu);
     mpv_destroy(watch);
     mpv_controller_destroy(ctrl);
+
+    /* Automatic WebVTT subtitle tracks: cycle Off -> DVD SPU -> Line 21 -> Auto - English -> Off,
+     * and survive a trip to the menu and back. */
+    {
+        char tmpdir[] = "/tmp/tdvd_mpv_sub_XXXXXX";
+        EXPECT(mkdtemp(tmpdir) != NULL, "mkdtemp failed");
+
+        tdvd_archive_t *arch = tdvd_archive_open(disc);
+        EXPECT(arch != NULL, "tdvd_archive_open(%s)", disc);
+        int nentries = tdvd_archive_entry_count(arch);
+        EXPECT(nentries > 0, "empty test archive");
+        for (int i = 0; i < nentries; i++) {
+            const char *ename = tdvd_archive_entry_name(arch, i);
+            size_t esz = 0;
+            void *edata = tdvd_archive_read_entry(arch, ename, &esz);
+            EXPECT(edata != NULL, "failed reading archive member %s", ename);
+            char outpath[1024];
+            snprintf(outpath, sizeof(outpath), "%s/%s", tmpdir, ename);
+            FILE *fp = fopen(outpath, "wb");
+            EXPECT(fp != NULL, "fopen(%s)", outpath);
+            if (esz > 0) {
+                EXPECT(fwrite(edata, 1, esz, fp) == esz, "fwrite(%s)", outpath);
+            }
+            fclose(fp);
+            free(edata);
+        }
+        tdvd_archive_close(arch);
+
+        char vttpath[1024];
+        snprintf(vttpath, sizeof(vttpath), "%s/VTS_01_SUB_auto_en.vtt", tmpdir);
+        FILE *vfp = fopen(vttpath, "wb");
+        EXPECT(vfp != NULL, "fopen(%s)", vttpath);
+        const char *vtt_body =
+            "WEBVTT\n\n"
+            "00:00:02.000 --> 00:00:15.000\n"
+            "AUTO SUBTITLE CUE\n\n";
+        fwrite(vtt_body, 1, strlen(vtt_body), vfp);
+        fclose(vfp);
+
+        ctrl = mpv_controller_init(NULL, NULL, NULL);
+        EXPECT(ctrl, "mpv_controller_init (auto subs)");
+        mpv = mpv_controller_get_handle(ctrl);
+        mpv_set_property_string(mpv, "ao", "null");
+        watch = NULL;
+
+        spu = spu_compositor_create();
+        vm = dvd_vm_bridge_init(tmpdir, mpv_controller_get_adapter(ctrl), spu);
+        EXPECT(vm, "dvd_vm_bridge_init(%s)", tmpdir);
+        EXPECT(dvd_vm_bridge_start(vm), "dvd_vm_bridge_start (auto subs)");
+
+        EXPECT(wait_for_path("VTS_01_VIDEO.mp4", 10.0), "auto-sub test didn't load title");
+        pump(0.5);
+        EXPECT(prop_int("sid", 0) <= 0, "subtitles started active before cycling");
+
+        /* 1: DVD SPU */
+        dvd_vm_bridge_cycle_subtitles(vm);
+        pump(0.3);
+        /* 2: Line 21 closed captions */
+        dvd_vm_bridge_cycle_subtitles(vm);
+        pump(0.3);
+        dvd_vm_bridge_seek_absolute(vm, 3.0);
+        pump(2.2);
+        codec = prop_str("current-tracks/sub/codec");
+        text = prop_str("sub-text");
+        EXPECT(codec && strcmp(codec, "eia_608") == 0,
+               "auto-sub cycle step 2 expected eia_608, got %s", codec ? codec : "(none)");
+        EXPECT(text && strstr(text, "TEST DISC CAPTION"),
+               "auto-sub cycle step 2 expected TEST DISC CAPTION, got %s", text ? text : "(none)");
+        mpv_free(codec);
+        mpv_free(text);
+
+        /* 3: Auto - English WebVTT */
+        dvd_vm_bridge_cycle_subtitles(vm);
+        pump(0.6);
+        codec = prop_str("current-tracks/sub/codec");
+        text = prop_str("sub-text");
+        EXPECT(codec && strcmp(codec, "webvtt") == 0,
+               "auto-sub cycle step 3 expected webvtt, got %s", codec ? codec : "(none)");
+        EXPECT(text && strstr(text, "AUTO SUBTITLE CUE"),
+               "auto-sub cycle step 3 expected AUTO SUBTITLE CUE, got %s", text ? text : "(none)");
+        mpv_free(codec);
+        mpv_free(text);
+
+        /* Menu round-trip keeps Auto - English active */
+        dvd_vm_bridge_menu(vm);
+        pump(1.5);
+        dvd_vm_bridge_right_button(vm);
+        pump(0.3);
+        dvd_vm_bridge_activate_button(vm);
+        EXPECT(wait_for_path("VTS_01_VIDEO.mp4", 5.0), "auto-sub resume didn't reload title");
+        pump(2.0);
+        text = prop_str("sub-text");
+        EXPECT(text && strstr(text, "AUTO SUBTITLE CUE"),
+               "auto-sub after menu expected AUTO SUBTITLE CUE, got %s", text ? text : "(none)");
+        mpv_free(text);
+
+        /* 4: Off */
+        dvd_vm_bridge_cycle_subtitles(vm);
+        pump(0.5);
+        codec = prop_str("current-tracks/sub/codec");
+        EXPECT(!codec && prop_int("sid", 0) <= 0,
+               "auto-sub cycle step 4 expected Off, got %s", codec ? codec : "");
+        mpv_free(codec);
+
+        dvd_vm_bridge_stop(vm);
+        dvd_vm_bridge_destroy(vm);
+        spu_compositor_destroy(spu);
+        mpv_controller_destroy(ctrl);
+
+        /* Remove temp directory contents */
+        arch = tdvd_archive_open(disc);
+        if (arch) {
+            int n = tdvd_archive_entry_count(arch);
+            for (int i = 0; i < n; i++) {
+                char p[1024];
+                snprintf(p, sizeof(p), "%s/%s", tmpdir, tdvd_archive_entry_name(arch, i));
+                unlink(p);
+            }
+            tdvd_archive_close(arch);
+        }
+        unlink(vttpath);
+        rmdir(tmpdir);
+        printf("Automatic WebVTT subtitles cycle and persist in mpv: OK\n");
+    }
+
     printf("All desktop playback tests passed!\n");
     return 0;
 }

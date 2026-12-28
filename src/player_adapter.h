@@ -45,11 +45,17 @@ typedef struct dvd_vm_highlight_info {
     dvd_vm_button_rect_t buttons[36];
 } dvd_vm_highlight_info_t;
 
+#define PLAYER_SUB_LINE21 (-1)
+
 typedef struct player_adapter_ops {
     /* audio_paths: audio_count separate audio files to play with the video
-     * (tracks 1..audio_count), or none when the video file has its own */
+     * (tracks 1..audio_count), or none when the video file has its own.
+     * sub_paths / sub_names: sub_count external automatic WebVTT subtitle
+     * tracks for the current title (tracks 1..sub_count). */
     int  (*load_file)(void *ctx, const char *video_path, const char *subfile_name,
-                      const char *const *audio_paths, int audio_count, uint64_t seq);
+                      const char *const *audio_paths, int audio_count,
+                      const char *const *sub_paths, const char *const *sub_names, int sub_count,
+                      uint64_t seq);
     void (*seek_exact)(void *ctx, uint64_t pts_nanos, bool paused, uint64_t seq);
     void (*set_paused)(void *ctx, bool paused);
     void (*set_audio_track)(void *ctx, int aid);
@@ -89,7 +95,8 @@ void player_adapter_reset(player_adapter_t *adapter);
 
 /* Commands (invoked by dvd_vm_bridge) */
 int  player_adapter_load_file(player_adapter_t *adapter, const char *video_path, const char *subfile_name,
-                              const char *const *audio_paths, int audio_count);
+                              const char *const *audio_paths, int audio_count,
+                              const char *const *sub_paths, const char *const *sub_names, int sub_count);
 void player_adapter_seek_exact(player_adapter_t *adapter, uint64_t pts_nanos, bool paused);
 void player_adapter_set_paused(player_adapter_t *adapter, bool paused);
 void player_adapter_set_audio_track(player_adapter_t *adapter, int aid);

@@ -336,16 +336,19 @@ def _new_member_info(name: str) -> zipfile.ZipInfo:
     return info
 
 
-def rewrite_archive(archive_path: str, replacements: dict[str, bytes]) -> None:
+def rewrite_archive(archive_path: str, replacements: dict[str, bytes],
+                    removals: set[str] | list[str] | tuple[str, ...] | None = None) -> None:
     """
-    Add or replace members of an archive (matched by base name, ignoring case).
+    Add, replace, or remove members of an archive (matched by base name, ignoring case).
 
     The archive is copied to a hidden temporary file next to it and renamed
     over the original, so a crash or full disk leaves the original intact.
     This costs a full copy of the archive, which is the price of never
     rewriting a multi-GB file in place.
     """
-    replace_lower = {name.lower() for name in replacements}
+    skip_lower = {name.lower() for name in replacements}
+    if removals:
+        skip_lower.update(os.path.basename(name).lower() for name in removals if name)
     parent = os.path.dirname(os.path.abspath(archive_path))
     fd, tmp = tempfile.mkstemp(prefix="." + os.path.basename(archive_path) + ".", suffix=".tmp", dir=parent)
     os.close(fd)
@@ -353,7 +356,7 @@ def rewrite_archive(archive_path: str, replacements: dict[str, bytes]) -> None:
         with zipfile.ZipFile(archive_path, "r") as zin, \
                 zipfile.ZipFile(tmp, "w", compression=zipfile.ZIP_STORED, allowZip64=True) as zout:
             for info in zin.infolist():
-                if os.path.basename(info.filename).lower() in replace_lower:
+                if os.path.basename(info.filename).lower() in skip_lower:
                     continue
                 copy = zipfile.ZipInfo(info.filename, date_time=info.date_time)
                 copy.compress_type = info.compress_type
@@ -372,13 +375,22 @@ def rewrite_archive(archive_path: str, replacements: dict[str, bytes]) -> None:
         raise
 
 
-def write_members(package: str, members: dict[str, bytes]) -> None:
-    """Add or replace files in a package directory or archive, safely."""
+def write_members(package: str, members: dict[str, bytes],
+                  removals: set[str] | list[str] | tuple[str, ...] | None = None) -> None:
+    """Add, replace, or remove files in a package directory or archive, safely."""
     if os.path.isdir(package):
+        if removals:
+            replace_lower = {name.lower() for name in members}
+            for name in removals:
+                bname = os.path.basename(name)
+                if bname and bname.lower() not in replace_lower:
+                    found = _find_dir_file(package, bname)
+                    if found:
+                        _unlink_quietly(found)
         for name, data in members.items():
             write_file_atomically(os.path.join(package, name), data)
     elif is_archive(package):
-        rewrite_archive(package, members)
+        rewrite_archive(package, members, removals=removals)
     else:
         raise ValueError(f"{package} is not a TinyDVD package")
 

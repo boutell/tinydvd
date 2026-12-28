@@ -6,7 +6,7 @@ Pure-Python library catalog, .tdvd archive reader, OS-native directory watcher
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import ctypes
 import ctypes.util
 import hashlib
@@ -26,6 +26,7 @@ import traceback
 
 import tinydvd_archive
 import tinydvd_metadata
+import tinydvd_subtitles
 
 
 IMPORT_IDLE = 0
@@ -33,6 +34,11 @@ IMPORT_RIPPING = 1
 IMPORT_CONVERTING = 2
 IMPORT_DONE = 3
 IMPORT_ERROR = 4
+
+SUB_IDLE = 0
+SUB_RUNNING = 1
+SUB_DONE = 2
+SUB_ERROR = 3
 
 IMPORT_MAX_LOGS = 64
 SOURCE_DETECT_TTL_SEC = 5.0
@@ -43,6 +49,13 @@ IMPORT_STATE_NAMES = {
     IMPORT_CONVERTING: "converting",
     IMPORT_DONE: "done",
     IMPORT_ERROR: "error",
+}
+
+SUB_STATE_NAMES = {
+    SUB_IDLE: "idle",
+    SUB_RUNNING: "running",
+    SUB_DONE: "done",
+    SUB_ERROR: "error",
 }
 
 
@@ -494,6 +507,8 @@ class CatalogItem:
     cast: str = ""
     genres: str = ""
     overview: str = ""
+    auto_subtitles: list[dict] = field(default_factory=list)
+    disc_subtitles: list[dict] = field(default_factory=list)
 
     def to_api_dict(self) -> dict:
         return {
@@ -507,6 +522,8 @@ class CatalogItem:
             "cast": self.cast,
             "genres": self.genres,
             "overview": self.overview,
+            "auto_subtitles": self.auto_subtitles,
+            "disc_subtitles": self.disc_subtitles,
         }
 
 
@@ -793,6 +810,12 @@ def _load_item(path: str) -> CatalogItem:
     except (TypeError, ValueError):
         pass
     meta_title = str(meta.get("title") or "").strip()
+    raw_subs = meta.get("auto_subtitles")
+    auto_subtitles = (
+        [dict(entry) for entry in raw_subs if isinstance(entry, dict)]
+        if isinstance(raw_subs, list) else []
+    )
+    disc_subtitles = tinydvd_subtitles.detect_disc_subtitles(path)
 
     return CatalogItem(
         id=disc_id_for_path(path),
@@ -806,19 +829,24 @@ def _load_item(path: str) -> CatalogItem:
         cast=_flatten_meta_field(meta.get("cast"))[:1023],
         genres=_flatten_meta_field(meta.get("genres"))[:127],
         overview=_flatten_meta_field(meta.get("overview"))[:1023],
+        auto_subtitles=auto_subtitles,
+        disc_subtitles=disc_subtitles,
     )
 
 
 class TinyDVDLibrary:
     """Thread-safe library catalog, archive reader, OS watcher, and import runner."""
 
-    def __init__(self, target_path: str, on_catalog_change=None, on_import_change=None):
+    def __init__(self, target_path: str, on_catalog_change=None, on_import_change=None,
+                 on_subtitle_change=None):
         self.catalog_lock = threading.Lock()
         self.catalog_cond = threading.Condition(self.catalog_lock)
         self.import_lock = threading.Lock()
+        self.sub_lock = threading.Lock()
 
         self.on_catalog_change = on_catalog_change
         self.on_import_change = on_import_change
+        self.on_subtitle_change = on_subtitle_change
 
         expanded = self._expand_path(target_path)
         self.target_path = expanded
@@ -848,6 +876,24 @@ class TinyDVDLibrary:
         self.imp_result_disc_path: str = ""
         self.imp_result_title: str = ""
         self.imp_logs: list[str] = []
+        # Automatic subtitle job state
+        self.sub_state: int = SUB_IDLE
+        self.sub_active: bool = False
+        self.sub_job_id: int = 0
+        self.sub_cancel_requested: bool = False
+        self.sub_proc: subprocess.Popen | None = None
+        self.sub_thread: threading.Thread | None = None
+        self.sub_start_time: int = 0
+        self.sub_disc_id: str = ""
+        self.sub_disc_path: str = ""
+        self.sub_disc_title: str = ""
+        self.sub_mode: str = tinydvd_subtitles.DEFAULT_MODE
+        self.sub_model: str = tinydvd_subtitles.DEFAULT_MODEL
+        self.sub_replace_id: str = ""
+        self.sub_stage_msg: str = ""
+        self.sub_progress_pct: int = -1
+        self.sub_error_msg: str = ""
+        self.sub_logs: list[str] = []
         self._detected_source: tuple[str, str] = ("", "")
         self._detected_at: float = 0.0
 
@@ -1265,6 +1311,200 @@ class TinyDVDLibrary:
         name = f"{stem}.tdvd"
         return name if os.path.exists(os.path.join(self._import_out_dir(), name)) else ""
 
+    def _notify_subtitle_change(self) -> None:
+        if self.on_subtitle_change:
+            try:
+                self.on_subtitle_change()
+            except Exception:
+                traceback.print_exc()
+
+    def _append_sub_log(self, line: str) -> None:
+        clean = (line or "").rstrip("\r\n")
+        if not clean:
+            return
+        with self.sub_lock:
+            self.sub_logs.append(clean[:255])
+            if len(self.sub_logs) > IMPORT_MAX_LOGS:
+                self.sub_logs = self.sub_logs[-IMPORT_MAX_LOGS:]
+
+    def get_subtitle_status(self) -> dict:
+        prefs = tinydvd_subtitles.load_preferences()
+        with self.sub_lock:
+            elapsed = int(time.time() - self.sub_start_time) if self.sub_start_time > 0 else 0
+            return {
+                "available": tinydvd_subtitles.is_available(),
+                "hf_token_configured": tinydvd_subtitles.has_hf_token(),
+                "models": list(tinydvd_subtitles.SUPPORTED_MODELS),
+                "default_mode": prefs["mode"],
+                "default_model": prefs["model"],
+                "state_code": self.sub_state,
+                "state": SUB_STATE_NAMES.get(self.sub_state, "idle"),
+                "active": self.sub_active,
+                "job_id": self.sub_job_id,
+                "elapsed_sec": elapsed,
+                "disc_id": self.sub_disc_id,
+                "disc_title": self.sub_disc_title,
+                "mode": self.sub_mode,
+                "model": self.sub_model,
+                "replace_id": self.sub_replace_id,
+                "stage_msg": self.sub_stage_msg,
+                "progress_pct": self.sub_progress_pct,
+                "error_msg": self.sub_error_msg,
+                "logs": list(self.sub_logs),
+            }
+
+    def start_subtitles(
+        self,
+        disc_id: str,
+        mode: str = "",
+        model: str = "",
+        replace_id: str = "",
+    ) -> tuple[bool, str]:
+        if not tinydvd_subtitles.is_available():
+            return False, "Automatic subtitling requires faster-whisper (reinstall with './install --with-subtitles')."
+        prefs = tinydvd_subtitles.load_preferences()
+        chosen_mode = (mode or prefs["mode"]).strip()
+        chosen_model = (model or prefs["model"]).strip()
+        if chosen_mode not in tinydvd_subtitles.SUPPORTED_MODES:
+            return False, f"Invalid subtitle mode: {chosen_mode}"
+        if chosen_model not in tinydvd_subtitles.SUPPORTED_MODELS:
+            return False, f"Unsupported Whisper model: {chosen_model}"
+
+        item = self.find_by_id(disc_id)
+        if not item or (disc_id and item.id != disc_id):
+            return False, "Movie not found."
+
+        scripts_dir = os.path.dirname(os.path.abspath(__file__))
+        sub_script = os.path.join(scripts_dir, "tinydvd_subtitles.py")
+        if not os.path.isfile(sub_script):
+            return False, "tinydvd_subtitles.py not found."
+
+        with self.import_lock:
+            if self.imp_active:
+                return False, "An import job is currently in progress."
+
+        with self.sub_lock:
+            if self.sub_active:
+                return False, "A subtitle job is already in progress."
+            self.sub_state = SUB_RUNNING
+            self.sub_active = True
+            self.sub_job_id += 1
+            self.sub_cancel_requested = False
+            self.sub_proc = None
+            self.sub_start_time = int(time.time())
+            self.sub_disc_id = item.id
+            self.sub_disc_path = item.path
+            self.sub_disc_title = item.title
+            self.sub_mode = chosen_mode
+            self.sub_model = chosen_model
+            self.sub_replace_id = (replace_id or "").strip()
+            self.sub_stage_msg = "Starting automatic subtitling..."
+            self.sub_progress_pct = 0
+            self.sub_error_msg = ""
+            self.sub_logs = [f">>> Generating {chosen_mode} subtitles ({chosen_model}) for {item.title}"]
+
+        tinydvd_subtitles.save_preferences(mode=chosen_mode, model=chosen_model)
+        self._notify_subtitle_change()
+        t = threading.Thread(
+            target=self._subtitle_worker,
+            args=(item.path, sub_script, chosen_mode, chosen_model, (replace_id or "").strip()),
+            name="tdvd-sub-worker",
+            daemon=True,
+        )
+        with self.sub_lock:
+            self.sub_thread = t
+        t.start()
+        return True, ""
+
+    def _run_sub_step(self, cmd: list[str], on_line) -> int:
+        with self.sub_lock:
+            if self.sub_cancel_requested:
+                raise RuntimeError("Subtitle generation cancelled.")
+            proc = subprocess.Popen(
+                cmd,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                errors="replace",
+                start_new_session=True,
+            )
+            self.sub_proc = proc
+        try:
+            if proc.stdout:
+                for line in proc.stdout:
+                    on_line(line.rstrip("\r\n"))
+            rc = proc.wait()
+        finally:
+            with self.sub_lock:
+                self.sub_proc = None
+                cancelled = self.sub_cancel_requested
+        if cancelled:
+            raise RuntimeError("Subtitle generation cancelled.")
+        return rc
+
+    def _subtitle_worker(
+        self, disc_path: str, sub_script: str, mode: str, model: str, replace_id: str
+    ) -> None:
+        try:
+            cmd = [sys.executable, "-u", sub_script, disc_path, "--mode", mode, "--model", model]
+            if replace_id:
+                cmd += ["--replace-id", replace_id]
+
+            def on_line(s: str) -> None:
+                prog = parse_convert_progress(s)
+                if prog is not None:
+                    pct, msg = prog
+                    changed = False
+                    with self.sub_lock:
+                        if msg and self.sub_stage_msg != msg:
+                            self.sub_stage_msg = msg
+                            changed = True
+                        if pct >= 0 and self.sub_progress_pct != pct:
+                            self.sub_progress_pct = pct
+                            changed = True
+                    if changed:
+                        self._notify_subtitle_change()
+                    return
+                self._append_sub_log(s)
+                self._notify_subtitle_change()
+
+            rc = self._run_sub_step(cmd, on_line)
+            if rc != 0:
+                raise RuntimeError(f"Subtitle generator exited with status {rc}.")
+
+            self.rescan()
+            with self.sub_lock:
+                self.sub_state = SUB_DONE
+                self.sub_active = False
+                self.sub_stage_msg = "Automatic subtitles ready!"
+                self.sub_progress_pct = 100
+            self._notify_subtitle_change()
+        except Exception as exc:
+            with self.sub_lock:
+                self.sub_proc = None
+                self.sub_state = SUB_ERROR
+                self.sub_active = False
+                self.sub_stage_msg = "Subtitle generation cancelled" if self.sub_cancel_requested else "Subtitle generation failed"
+                self.sub_progress_pct = -1
+                self.sub_error_msg = str(exc)[:511]
+            self._notify_subtitle_change()
+
+    def cancel_subtitles(self) -> None:
+        proc = None
+        with self.sub_lock:
+            self.sub_cancel_requested = True
+            proc = self.sub_proc
+        if proc and proc.poll() is None:
+            try:
+                os.killpg(proc.pid, signal.SIGTERM)
+            except OSError:
+                try:
+                    proc.terminate()
+                except OSError:
+                    pass
+        self._notify_subtitle_change()
+
     def start_import(self, source: str, title: str = "", skip_enrichment: bool = False,
                      replace: str = "") -> tuple[bool, str]:
         """
@@ -1294,6 +1534,10 @@ class TinyDVDLibrary:
         # A disc mounted from a drive is ripped from the drive (see
         # optical_device_for); its folder name still makes the title
         rip_src = optical_device_for(src) or src
+
+        with self.sub_lock:
+            if self.sub_active:
+                return False, "A subtitle job is currently in progress."
 
         with self.import_lock:
             busy = self.imp_active
@@ -1592,6 +1836,7 @@ class TinyDVDLibrary:
 
     def destroy(self) -> None:
         self.cancel_import()
+        self.cancel_subtitles()
         self._watch_stop = True
         self._wake_watcher(b"q")
         with self.catalog_cond:
@@ -1602,6 +1847,10 @@ class TinyDVDLibrary:
             t = self.imp_thread
         if t and t.is_alive():
             t.join(timeout=2.0)
+        with self.sub_lock:
+            st = self.sub_thread
+        if st and st.is_alive():
+            st.join(timeout=2.0)
         for fd_attr in ("_wake_r", "_wake_w"):
             fd = getattr(self, fd_attr, -1)
             if fd >= 0:

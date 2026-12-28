@@ -95,10 +95,14 @@ struct mpv_controller {
     atomic_bool needs_render;
     /* Audio track to (re)apply once the next file has loaded */
     atomic_int pending_aid;
-    /* Subtitle track the VM chose (0 for none). mpv goes back to choosing for
-     * itself with each file, and a video's closed caption track only appears
-     * once it starts decoding, so this is applied again on both */
+    /* Subtitle track the VM chose (0 for none, PLAYER_SUB_LINE21 for closed
+     * captions, or 1..N for external automatic subtitles). mpv resets track
+     * selection on loadfile and eia_608 only appears once decoding starts, so
+     * this is refreshed and re-applied on load and track-list changes */
     atomic_int pending_sid;
+    atomic_int loaded_sub_count;
+    atomic_int line21_sid;
+    atomic_int external_sub_sids[16];
     /* Display aspect of the current video (width / height) x 10000, 0 if unknown */
     atomic_int display_aspect_e4;
     /* Current file duration in milliseconds, 0 if unknown */
@@ -125,8 +129,11 @@ static void send_pause_internal(mpv_handle *mpv, bool paused) {
 /* ---- player_adapter ops (called with the adapter lock held) ---- */
 
 static int mpv_op_load_file(void *ctx, const char *video_path, const char *subfile_name,
-                            const char *const *audio_paths, int audio_count, uint64_t seq) {
+                            const char *const *audio_paths, int audio_count,
+                            const char *const *sub_paths, const char *const *sub_names, int sub_count,
+                            uint64_t seq) {
     (void)subfile_name;
+    (void)sub_names;
     (void)seq;
     mpv_controller_t *ctrl = (mpv_controller_t *)ctx;
     if (!ctrl || !ctrl->mpv || !video_path) return -1;
@@ -146,6 +153,25 @@ static int mpv_op_load_file(void *ctx, const char *video_path, const char *subfi
     int err = mpv_set_property_async(ctrl->mpv, 0, "options/audio-files", MPV_FORMAT_NODE, &node);
     if (err < 0) {
         fprintf(stderr, "[mpv_controller] Couldn't set the audio files: %s\n", mpv_error_string(err));
+    }
+
+    if (sub_count < 0) sub_count = 0;
+    if (sub_count > 16) sub_count = 16;
+    mpv_node sub_items[16];
+    for (int i = 0; i < sub_count; i++) {
+        sub_items[i].format = MPV_FORMAT_STRING;
+        sub_items[i].u.string = (char *)sub_paths[i];
+    }
+    mpv_node_list sub_list = { .num = sub_count, .values = sub_items, .keys = NULL };
+    mpv_node sub_node = { .format = MPV_FORMAT_NODE_ARRAY, .u.list = &sub_list };
+    err = mpv_set_property_async(ctrl->mpv, 0, "options/sub-files", MPV_FORMAT_NODE, &sub_node);
+    if (err < 0) {
+        fprintf(stderr, "[mpv_controller] Couldn't set the subtitle files: %s\n", mpv_error_string(err));
+    }
+    atomic_store(&ctrl->loaded_sub_count, sub_count);
+    atomic_store(&ctrl->line21_sid, 0);
+    for (int i = 0; i < 16; i++) {
+        atomic_store(&ctrl->external_sub_sids[i], (i < sub_count) ? (i + 1) : 0);
     }
 
     atomic_store(&ctrl->duration_ms, 0);
@@ -184,21 +210,63 @@ static void mpv_op_set_audio_track(void *ctx, int aid) {
     send_aid_property_internal(ctrl->mpv, aid);
 }
 
-static void send_sid_property_internal(mpv_handle *mpv, int sid) {
-    if (sid <= 0) {
+static void refresh_sub_track_ids(mpv_controller_t *ctrl) {
+    if (!ctrl || !ctrl->mpv) return;
+    int64_t count = 0;
+    if (mpv_get_property(ctrl->mpv, "track-list/count", MPV_FORMAT_INT64, &count) < 0 || count <= 0) {
+        return;
+    }
+    int line21 = 0;
+    int ext_idx = 0;
+    for (int64_t i = 0; i < count; i++) {
+        char key[64];
+        snprintf(key, sizeof(key), "track-list/%lld/type", (long long)i);
+        char *type = mpv_get_property_string(ctrl->mpv, key);
+        bool is_sub = (type && strcmp(type, "sub") == 0);
+        mpv_free(type);
+        if (!is_sub) continue;
+
+        int64_t id = 0;
+        snprintf(key, sizeof(key), "track-list/%lld/id", (long long)i);
+        if (mpv_get_property(ctrl->mpv, key, MPV_FORMAT_INT64, &id) < 0 || id <= 0) continue;
+
+        int ext = 0;
+        snprintf(key, sizeof(key), "track-list/%lld/external", (long long)i);
+        mpv_get_property(ctrl->mpv, key, MPV_FORMAT_FLAG, &ext);
+        if (ext) {
+            if (ext_idx < 16) {
+                atomic_store(&ctrl->external_sub_sids[ext_idx++], (int)id);
+            }
+        } else if (line21 == 0) {
+            line21 = (int)id;
+        }
+    }
+    atomic_store(&ctrl->line21_sid, line21);
+}
+
+static void send_sid_property_internal(mpv_controller_t *ctrl, int sid) {
+    if (!ctrl || !ctrl->mpv) return;
+    int resolved = 0;
+    if (sid == PLAYER_SUB_LINE21) {
+        resolved = atomic_load(&ctrl->line21_sid);
+    } else if (sid > 0) {
+        resolved = (sid <= 16) ? atomic_load(&ctrl->external_sub_sids[sid - 1]) : sid;
+        if (resolved <= 0) resolved = sid;
+    }
+    if (resolved <= 0) {
         const char *val = "no";
-        mpv_set_property_async(mpv, 0, "sid", MPV_FORMAT_STRING, &val);
+        mpv_set_property_async(ctrl->mpv, 0, "sid", MPV_FORMAT_STRING, &val);
     } else {
-        int64_t track_id = (int64_t)sid;
-        mpv_set_property_async(mpv, 0, "sid", MPV_FORMAT_INT64, &track_id);
+        int64_t track_id = (int64_t)resolved;
+        mpv_set_property_async(ctrl->mpv, 0, "sid", MPV_FORMAT_INT64, &track_id);
     }
 }
 
 static void mpv_op_set_subtitle_track(void *ctx, int sid) {
     mpv_controller_t *ctrl = (mpv_controller_t *)ctx;
     if (!ctrl || !ctrl->mpv) return;
-    atomic_store(&ctrl->pending_sid, sid > 0 ? sid : 0);
-    send_sid_property_internal(ctrl->mpv, sid);
+    atomic_store(&ctrl->pending_sid, sid);
+    send_sid_property_internal(ctrl, sid);
 }
 
 static void mpv_op_osd_message(void *ctx, const char *msg) {
@@ -242,6 +310,11 @@ mpv_controller_t *mpv_controller_init(void *(*get_proc_address)(void *, const ch
     atomic_init(&ctrl->pending_aid, 1);
     atomic_init(&ctrl->display_aspect_e4, 0);
     atomic_init(&ctrl->pending_sid, 0);
+    atomic_init(&ctrl->loaded_sub_count, 0);
+    atomic_init(&ctrl->line21_sid, 0);
+    for (int i = 0; i < 16; i++) {
+        atomic_init(&ctrl->external_sub_sids[i], 0);
+    }
     atomic_init(&ctrl->duration_ms, 0);
     atomic_init(&ctrl->muted, false);
 
@@ -356,7 +429,9 @@ void mpv_controller_poll_events(mpv_controller_t *ctrl) {
             if (aid > 0) {
                 send_aid_property_internal(ctrl->mpv, aid);
             }
-            send_sid_property_internal(ctrl->mpv, atomic_load(&ctrl->pending_sid));
+            send_sid_property_internal(ctrl, atomic_load(&ctrl->pending_sid));
+            refresh_sub_track_ids(ctrl);
+            send_sid_property_internal(ctrl, atomic_load(&ctrl->pending_sid));
             /* Dispatches any seek the VM requested while the file was loading */
             player_adapter_notify_file_loaded(a, 0);
         } else if (event->event_id == MPV_EVENT_PLAYBACK_RESTART) {
@@ -394,8 +469,9 @@ void mpv_controller_poll_events(mpv_controller_t *ctrl) {
             } else if (strcmp(prop->name, "mute") == 0 && prop->format == MPV_FORMAT_FLAG) {
                 atomic_store(&ctrl->muted, *(int *)prop->data != 0);
             } else if (strcmp(prop->name, "track-list/count") == 0) {
-                /* A closed caption track has appeared (or the file changed) */
-                send_sid_property_internal(ctrl->mpv, atomic_load(&ctrl->pending_sid));
+                /* A closed caption or external subtitle track has appeared */
+                refresh_sub_track_ids(ctrl);
+                send_sid_property_internal(ctrl, atomic_load(&ctrl->pending_sid));
             }
         }
     }

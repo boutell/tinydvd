@@ -50,7 +50,7 @@ def scan_menu_button_runs(mvob_bytes: bytes) -> list[tuple[int, float, float]]:
         if sec[14:18] == b"\x00\x00\x01\xbb" and sec[38:42] == b"\x00\x00\x01\xbf" and sec[44] == 0x00:
             pci = sec[45:45 + 980]
             hli_ss = struct.unpack(">H", pci[0x60:0x62])[0] & 3
-            btn_ns = min(36, pci[0x72] & 0x3F)
+            btn_ns = min(36, pci[0x71] & 0x3F)
             if hli_ss in (1, 3):
                 active_btns = btn_ns
             elif hli_ss == 2:

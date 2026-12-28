@@ -43,6 +43,16 @@ uint8_t *tdvd_archive_read_entry(const tdvd_archive_t *ar, const char *filename,
  */
 const char *tdvd_archive_path(const tdvd_archive_t *ar);
 
+/**
+ * Number of stored entries indexed in the archive.
+ */
+size_t tdvd_archive_entry_count(const tdvd_archive_t *ar);
+
+/**
+ * Base name of entry at index (0..tdvd_archive_entry_count-1), or NULL.
+ */
+const char *tdvd_archive_entry_name(const tdvd_archive_t *ar, size_t index);
+
 #ifdef __cplusplus
 }
 #endif

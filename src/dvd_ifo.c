@@ -566,7 +566,7 @@ bool dvd_nav_read_pci(dvd_pci_t *pci, const uint8_t *buf, size_t buf_len) {
 
     pci->vobu_uop_ctl = be32(buf + 0x08);
     pci->hli.hl_gi.hli_ss = (uint8_t)(be16(buf + 0x60) & 0x0003U);
-    pci->hli.hl_gi.btn_ns = (uint8_t)(buf[0x72] & 0x3FU);
+    pci->hli.hl_gi.btn_ns = (uint8_t)(buf[0x71] & 0x3FU);
     if (pci->hli.hl_gi.btn_ns > 36) {
         pci->hli.hl_gi.btn_ns = 36;
     }

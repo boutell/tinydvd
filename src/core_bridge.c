@@ -525,6 +525,7 @@ static int dispatch_vm_action(dvd_vm_bridge_t *vm, const char *action, int x, in
         { "menu",         dvd_vm_bridge_menu },
         { "prev_chapter", dvd_vm_bridge_prev_chapter },
         { "next_chapter", dvd_vm_bridge_next_chapter },
+        { "skip",         dvd_vm_bridge_skip },
         { "cycle_subs",   dvd_vm_bridge_cycle_subtitles },
         { "cycle_audio",  dvd_vm_bridge_cycle_audio },
     };
@@ -1275,11 +1276,31 @@ static void emit_session_json(tdvd_vm_session_t *s, const char *json) {
     }
 }
 
+static void extract_auto_sub_lang(const char *sub_name, char *out_lang, size_t out_len) {
+    if (!out_lang || out_len < 2) return;
+    snprintf(out_lang, out_len, "%s", "und");
+    if (!sub_name) return;
+    const char *p = strstr(sub_name, "_SUB_auto_");
+    if (!p) p = strstr(sub_name, "_sub_auto_");
+    if (!p) return;
+    p += 10;
+    const char *dot = strrchr(p, '.');
+    size_t len = dot ? (size_t)(dot - p) : strlen(p);
+    if (len == 0 || len >= out_len) return;
+    for (size_t i = 0; i < len; i++) {
+        out_lang[i] = (char)tolower((unsigned char)p[i]);
+    }
+    out_lang[len] = '\0';
+}
+
 static int sess_adapter_load_file(void *ctx, const char *video_path, const char *subfile_name,
-                                  const char *const *audio_paths, int audio_count, uint64_t seq) {
+                                  const char *const *audio_paths, int audio_count,
+                                  const char *const *sub_paths, const char *const *sub_names, int sub_count,
+                                  uint64_t seq) {
     /* The browser finds a video's audio files through its HLS playlist */
     (void)audio_paths;
     (void)audio_count;
+    (void)sub_paths;
     tdvd_vm_session_t *s = (tdvd_vm_session_t *)ctx;
     if (!s) return -1;
 
@@ -1306,10 +1327,35 @@ static int sess_adapter_load_file(void *ctx, const char *video_path, const char 
     s->last_active_btn = 0;
     pthread_mutex_unlock(&s->state_lock);
 
-    char buf[1024];
+    char subs_json[6144] = "[";
+    size_t spos = 1;
+    if (sub_count > 0 && sub_names) {
+        for (int i = 0; i < sub_count; i++) {
+            if (!sub_names[i] || !sub_names[i][0]) continue;
+            char lang[16], e_name[256], e_lang[32], raw_lbl[128], e_lbl[256], entry[768];
+            extract_auto_sub_lang(sub_names[i], lang, sizeof(lang));
+            escape_json_str(sub_names[i], e_name, sizeof(e_name));
+            escape_json_str(lang, e_lang, sizeof(e_lang));
+            snprintf(raw_lbl, sizeof(raw_lbl), "Auto - %s (%s)", dvd_vm_lang_name(lang), lang);
+            escape_json_str(raw_lbl, e_lbl, sizeof(e_lbl));
+            snprintf(entry, sizeof(entry),
+                     "%s{\"id\":%d,\"url\":\"/api/media/%s?disc=%s\",\"lang\":\"%s\",\"label\":\"%s\"}",
+                     (spos > 1) ? "," : "", i + 1, e_name, e_disc, e_lang, e_lbl);
+            size_t elen = strlen(entry);
+            if (spos + elen + 2 < sizeof(subs_json)) {
+                memcpy(subs_json + spos, entry, elen);
+                spos += elen;
+                subs_json[spos] = '\0';
+            }
+        }
+    }
+    subs_json[spos++] = ']';
+    subs_json[spos] = '\0';
+
+    char buf[8192];
     snprintf(buf, sizeof(buf),
-             "{\"type\":\"video_load\",\"src\":\"/api/media/%s.m3u8?disc=%s\",\"pts\":0.000,\"paused\":false,\"seq\":%llu}",
-             e_base, e_disc, (unsigned long long)seq);
+             "{\"type\":\"video_load\",\"src\":\"/api/media/%s.m3u8?disc=%s\",\"pts\":0.000,\"paused\":false,\"subtitles\":%s,\"seq\":%llu}",
+             e_base, e_disc, subs_json, (unsigned long long)seq);
     emit_session_json(s, buf);
     emit_session_json(s, "{\"type\":\"highlight\",\"data_url\":null,\"w\":720,\"h\":480,\"active_btn\":0,\"buttons\":[]}");
     return 0;
@@ -1342,8 +1388,11 @@ static void sess_adapter_set_audio_track(void *ctx, int aid) {
 }
 
 static void sess_adapter_set_subtitle_track(void *ctx, int sid) {
-    (void)ctx;
-    (void)sid;
+    tdvd_vm_session_t *s = (tdvd_vm_session_t *)ctx;
+    if (!s) return;
+    char buf[128];
+    snprintf(buf, sizeof(buf), "{\"type\":\"subtitle_track\",\"track\":%d}", sid);
+    emit_session_json(s, buf);
 }
 
 static void sess_adapter_osd_message(void *ctx, const char *msg) {

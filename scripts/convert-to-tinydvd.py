@@ -1345,7 +1345,7 @@ def pick_thumbnail(source_dir):
 
 # Archive member order: navigation data first, then the small files, then
 # the large videos, so the player finds what it needs near the start
-PACKAGE_ORDER = {".ifo": 0, ".bup": 0, ".json": 1, ".png": 1, ".jpg": 1, ".jpeg": 1,
+PACKAGE_ORDER = {".ifo": 0, ".bup": 0, ".json": 1, ".vtt": 1, ".png": 1, ".jpg": 1, ".jpeg": 1,
                  ".mvob": 2, ".mp4": 3, ".txt": 4}
 
 
