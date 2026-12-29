@@ -614,13 +614,11 @@ int main(int argc, char **argv) {
     seeks = snapshot().seeks;
     dvd_vm_bridge_seek_absolute(vm, 4.0);
     expect_position(4.0, seeks, "seek back to 4 s");
-    seeks = snapshot().seeks;
-    dvd_vm_bridge_seek_absolute(vm, 500.0);
-    expect_position(19.5, seeks, "seek past the end of the title");
     printf("Seeking: OK\n");
 
     /* Subtitles: the disc has one subtitle track and line 21 captions, and
-     * cycling offers each, then off */
+     * cycling offers each, then off. Done here, with most of the title still to
+     * play, because the menu has no captions to offer */
     static const char *const subs_cycle[] = { "Track 1", "Closed Captions (line 21)", "Off" };
     for (int i = 0; i < 3; i++) {
         int osds = snapshot().osds;
@@ -630,6 +628,23 @@ int main(int argc, char **argv) {
                "cycle subtitles: press %d showed \"%s\", expected %s", i + 1, snapshot().osd, subs_cycle[i]);
     }
     printf("Subtitle cycling (track 1, closed captions, off): OK\n");
+
+    /* Seeking past the end lands on the title's last VOBU. That lasts only a
+     * moment before the disc returns to its menu, where seeks are ignored, so
+     * follow it there and play the title again before testing anything else */
+    seeks = snapshot().seeks;
+    dvd_vm_bridge_seek_absolute(vm, 500.0);
+    expect_position(19.5, seeks, "seek past the end of the title");
+    expect_playing(MENU_VIDEO, "title ends after seeking past the end");
+    EXPECT(wait_until(button_count_is, &two), "menu after the title: HLI not active");
+    dvd_vm_bridge_left_button(vm);
+    EXPECT(wait_until(button_is, &one), "menu after the title: expected button 1 active, have %d",
+           snapshot().active_button);
+    seeks = snapshot().seeks;
+    dvd_vm_bridge_activate_button(vm);
+    expect_playing(TITLE_VIDEO, "play the title again");
+    expect_position(0.0, seeks, "play the title again");
+    printf("Seeking past the end: OK\n");
 
     /* Skip: jumps to the last VOBU near the end of the title, then transitions to menu */
     seeks = snapshot().seeks;
