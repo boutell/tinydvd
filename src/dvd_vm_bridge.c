@@ -116,6 +116,7 @@ struct dvd_vm_bridge {
     dvd_pgc_t       *current_pgc;
     int          cell_nr;     /* 1-based index into current_pgc->cell_playback */
     int          enter_depth; /* Guard against recursive Pre-command loops */
+    bool         recovering_missing; /* Guard against recursive missing-VTS fallback */
 
     /* Active domain compact .mvob index & companion video state */
     dvd_domain_t indexed_domain;
@@ -165,6 +166,8 @@ struct dvd_vm_bridge {
 static void emit_highlight_event(dvd_vm_bridge_t *b);
 static void emit_state_event(dvd_vm_bridge_t *b, int cell_nr);
 static void refresh_escape_available(dvd_vm_bridge_t *b);
+static void vm_osd_message(dvd_vm_bridge_t *b, const char *msg);
+static bool is_dummy_rsm_menu(const dvd_pgc_t *pgc);
 
 /* TINYDVD_TRACE=1 logs navigation to stderr: every PGC entered and every
  * navigation command run, with the general registers. For diagnosing discs
@@ -1132,6 +1135,113 @@ static void ensure_domain_indexed(dvd_vm_bridge_t *b) {
     }
 }
 
+static bool vm_enter_pgc_impl(dvd_vm_bridge_t *b, dvd_domain_t dom, int vts_nr, int pgc_nr, int start_cell);
+
+static bool vm_fallback_from_missing(dvd_vm_bridge_t *b, dvd_domain_t missed_dom, int missed_vts, int missed_pgc) {
+    if (!b || b->recovering_missing) {
+        return false;
+    }
+    b->recovering_missing = true;
+
+    char osd[128];
+    if (missed_vts >= 1) {
+        snprintf(osd, sizeof(osd), "Skipped missing title set %d", missed_vts);
+    } else {
+        snprintf(osd, sizeof(osd), "Skipped missing disc section");
+    }
+    vm_osd_message(b, osd);
+
+    int max_vts = 1;
+    if (b->vmgi && b->vmgi->tt_srpt) {
+        for (uint16_t i = 0; i < b->vmgi->tt_srpt->nr_of_srpts; i++) {
+            int v = b->vmgi->tt_srpt->title[i].title_set_nr;
+            if (v > max_vts && v < 100) max_vts = v;
+        }
+    }
+
+    char vname[64];
+    char vpath[1024];
+    bool ok = false;
+
+    /* Fallback 1: an interactive menu whose IFO and video actually exist */
+    if (!ok && b->effective_root_vts >= 1 && b->effective_root_pgc_nr >= 1 &&
+        !(missed_dom == DVD_DOMAIN_VTSM && missed_vts == b->effective_root_vts &&
+          missed_pgc == b->effective_root_pgc_nr)) {
+        snprintf(vname, sizeof(vname), "VTS_%02d_0_VIDEO.mp4", b->effective_root_vts);
+        if (resolve_video_subfile(b, vname, vpath, sizeof(vpath))) {
+            dvd_pgc_t *pgc = lookup_pgc(b, DVD_DOMAIN_VTSM, b->effective_root_vts, b->effective_root_pgc_nr);
+            if (pgc && !is_dummy_rsm_menu(pgc) && pgc->nr_of_cells > 0) {
+                fprintf(stderr, "[dvd_vm] Recovering to root menu (VTS %d, PGC %d)\n",
+                        b->effective_root_vts, b->effective_root_pgc_nr);
+                ok = vm_enter_pgc_impl(b, DVD_DOMAIN_VTSM, b->effective_root_vts, b->effective_root_pgc_nr, 1);
+            }
+        }
+    }
+
+    if (!ok) {
+        for (int v = 1; v <= max_vts; v++) {
+            int root_pgcn = find_menu_pgc_by_entry_id(b, DVD_DOMAIN_VTSM, v, 3);
+            if (missed_dom == DVD_DOMAIN_VTSM && missed_vts == v && missed_pgc == root_pgcn) {
+                continue;
+            }
+            snprintf(vname, sizeof(vname), "VTS_%02d_0_VIDEO.mp4", v);
+            if (!resolve_video_subfile(b, vname, vpath, sizeof(vpath))) {
+                continue;
+            }
+            dvd_pgc_t *menu_pgc = lookup_pgc(b, DVD_DOMAIN_VTSM, v, root_pgcn);
+            if (menu_pgc && !is_dummy_rsm_menu(menu_pgc) && menu_pgc->nr_of_cells > 0) {
+                fprintf(stderr, "[dvd_vm] Recovering to VTS %d root menu (PGC %d)\n", v, root_pgcn);
+                ok = vm_enter_pgc_impl(b, DVD_DOMAIN_VTSM, v, root_pgcn, 1);
+                break;
+            }
+        }
+    }
+
+    if (!ok && missed_dom != DVD_DOMAIN_VMGM) {
+        if (resolve_video_subfile(b, "VIDEO_TS_VIDEO.mp4", vpath, sizeof(vpath))) {
+            dvd_pgc_t *vmgm = lookup_pgc(b, DVD_DOMAIN_VMGM, 0, 1);
+            if (vmgm && vmgm->nr_of_cells > 0) {
+                fprintf(stderr, "[dvd_vm] Recovering to VMGM menu (PGC 1)\n");
+                ok = vm_enter_pgc_impl(b, DVD_DOMAIN_VMGM, 0, 1, 1);
+            }
+        }
+    }
+
+    /* Fallback 2: longest playable title (when no working menu is available) */
+    if (!ok) {
+        int best_vts = 0;
+        int best_pgc = 0;
+        int best_cells = 0;
+        for (int v = 1; v <= max_vts; v++) {
+            snprintf(vname, sizeof(vname), "VTS_%02d_VIDEO.mp4", v);
+            if (!resolve_video_subfile(b, vname, vpath, sizeof(vpath))) {
+                continue;
+            }
+            dvd_pgcit_t *pgcit = get_title_pgcit(b, v);
+            if (!pgcit) continue;
+            for (int p = 1; p <= pgcit->nr_of_pgci_srp; p++) {
+                if (missed_dom == DVD_DOMAIN_VTSTT && missed_vts == v && missed_pgc == p) {
+                    continue;
+                }
+                dvd_pgc_t *tpgc = pgcit->pgci_srp[p - 1].pgc;
+                if (tpgc && tpgc->nr_of_cells > best_cells) {
+                    best_cells = tpgc->nr_of_cells;
+                    best_vts = v;
+                    best_pgc = p;
+                }
+            }
+        }
+        if (best_vts >= 1) {
+            fprintf(stderr, "[dvd_vm] Recovering to main title (VTS %d, PGC %d, %d cells)\n",
+                    best_vts, best_pgc, best_cells);
+            ok = vm_enter_pgc_impl(b, DVD_DOMAIN_VTSTT, best_vts, best_pgc, 1);
+        }
+    }
+
+    b->recovering_missing = false;
+    return ok;
+}
+
 static bool vm_enter_pgc_impl(dvd_vm_bridge_t *b, dvd_domain_t dom, int vts_nr, int pgc_nr, int start_cell) {
     if (!b || !b->running || b->enter_depth >= 16) {
         return false;
@@ -1139,6 +1249,9 @@ static bool vm_enter_pgc_impl(dvd_vm_bridge_t *b, dvd_domain_t dom, int vts_nr, 
     dvd_pgc_t *pgc = lookup_pgc(b, dom, vts_nr, pgc_nr);
     if (!pgc) {
         fprintf(stderr, "[dvd_vm] Warning: PGC not found (dom=%d, vts=%d, pgc=%d)\n", dom, vts_nr, pgc_nr);
+        if (dom != DVD_DOMAIN_FP && vm_fallback_from_missing(b, dom, vts_nr, pgc_nr)) {
+            return true;
+        }
         b->domain = DVD_DOMAIN_EXIT;
         return false;
     }
@@ -2384,7 +2497,7 @@ static void *vm_thread_func(void *arg) {
         }
 
         /* Handle Cell still_time (0xFF = infinite menu/still wait; 1..254 = N seconds) */
-        if (cell->still_time > 0) {
+        if (cell->still_time > 0 && (cell_vobu_count > 0 || b->vobu_count > 0)) {
             b->user_paused = true;
             if (b->resolving_root_menu && (b->domain == DVD_DOMAIN_VTSM || b->domain == DVD_DOMAIN_VMGM)) {
                 b->effective_root_vts = b->vts_nr;

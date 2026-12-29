@@ -735,6 +735,7 @@ RUNTIME_SCRIPTS=(
     tinydvd_library.py
     tinydvd_metadata.py
     tinydvd_mp4.py
+    tinydvd_rip.py
     tinydvd_subtitles.py
     tinydvd_web_server.py
     convert-to-tinydvd.py

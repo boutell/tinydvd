@@ -174,7 +174,7 @@ brew install cmake pkg-config mpv sdl2 cairo pango zlib ffmpeg python@3.12
 sudo apt-get update
 sudo apt-get install -y \
     build-essential cmake pkg-config \
-    dvdbackup \
+    libdvdread8 \
     libmpv-dev libsdl2-dev libgl1-mesa-dev \
     libcairo2-dev libpango1.0-dev zlib1g-dev \
     ffmpeg python3 python3-venv
@@ -184,7 +184,7 @@ sudo apt-get install -y \
 ```bash
 sudo dnf install -y \
     gcc gcc-c++ cmake pkgconf-pkg-config \
-    dvdbackup \
+    libdvdread \
     mpv-libs-devel SDL2-devel mesa-libGL-devel \
     cairo-devel pango-devel zlib-devel \
     ffmpeg python3
@@ -192,11 +192,11 @@ sudo dnf install -y \
 
 #### Linux (Arch Linux)
 ```bash
-sudo pacman -S --needed cmake base-devel pkgconf dvdbackup mpv sdl2 cairo pango zlib ffmpeg python
+sudo pacman -S --needed cmake base-devel pkgconf libdvdread mpv sdl2 cairo pango zlib ffmpeg python
 ```
 
-#### Optional: ripping from a drive (`dvdbackup`)
-Importing a disc straight from an optical drive uses `dvdbackup`. The Linux commands above include it; on macOS, `brew install dvdbackup`. It isn't needed to build TinyDVD, play `.tdvd` files, or import ripped `VIDEO_TS` folders or `.iso` images (mounted automatically with `hdiutil` on macOS; mounted first or extracted with `7z` on Linux).
+#### Optional: ripping from a drive (`libdvdread`)
+Importing a disc straight from an optical drive runs [`scripts/tinydvd_rip.py`](scripts/tinydvd_rip.py) using `libdvdread` (with automatic `.IFO` → `.BUP` fallback, per-title-set error survival, and live progress). The Linux commands above include it (`libdvdread8t64` on Ubuntu 24.04+); on macOS, `brew install libdvdread`. It isn't needed to build TinyDVD, play `.tdvd` files, or import ripped `VIDEO_TS` folders or `.iso` images (mounted automatically with `hdiutil` on macOS; mounted first or extracted with `7z` on Linux).
 </details>
 
 This builds the player at `./build/tinydvd`, which runs straight from the source tree.
@@ -209,10 +209,10 @@ If you are starting from a disc in an optical drive, use `dvdbackup` to rip it t
 
 ```bash
 # macOS (find your DVD drive with `diskutil list`, e.g., /dev/rdisk4):
-dvdbackup -M -i /dev/rdisk4 -o ./rips
+./scripts/tinydvd_rip.py /dev/rdisk4 ./rips/MY_MOVIE
 
 # Linux (default optical drive /dev/sr0):
-dvdbackup -M -i /dev/sr0 -o ./rips
+./scripts/tinydvd_rip.py /dev/sr0 ./rips/MY_MOVIE
 ```
 
 #### Step 2: Convert with `convert-to-tinydvd`
@@ -282,7 +282,7 @@ You can stream any `.tdvd` movie or an entire folder of movies to modern web bro
 ```
 
 * **Login**: one shared password (see [Web player usage guide](#web-player-usage-guide)). Logins last 30 days; changing the password signs everyone out.
-* **Built-in DVD Importer** (with `--allow-web-import`): Click **"+ Import DVD"** in the library header to rip an optical disc (`dvdbackup`), convert it to `.tdvd`, and refresh the catalog without leaving the browser.
+* **Built-in DVD Importer** (with `--allow-web-import`): Click **"+ Import DVD"** in the library header to rip an optical disc (`libdvdread` via `tinydvd_rip.py`), convert it to `.tdvd`, and refresh the catalog without leaving the browser.
 * **Multi-Session Isolation**: Every browser tab and device gets its own independent DVD VM and playback timeline—different family members can watch or browse different movies at the same time without interfering with each other.
 * **Streaming straight from your files**: the web player reads the same video and audio files as the desktop player, in place inside each `.tdvd`, with no copies, conversion or cache. Videos stream as HLS in segments of a few seconds, so starting, seeking and skipping chapters download only what's needed, which keeps things quick over slower connections too. Only the audio track you're listening to is downloaded. Safari plays HLS itself; other browsers use the bundled [hls.js](https://github.com/video-dev/hls.js). While a video loads, the player shows a spinner and the disc waits for it.
 * **Live Catalog Search**: Search your collection instantly by **actor, director, genre, title, year**, or plot summary.
@@ -454,5 +454,5 @@ The web player bundles **hls.js** (**Apache-2.0**) in `web/vendor/`, with its li
 
 When compiled against a typical distribution or Homebrew GPL-enabled build of `libmpv`, **any distributed compiled binary packages are combined works subject to the GPL** (requiring corresponding source availability and GPL license notices if you redistribute binaries). If built against an LGPL-only `libmpv` (e.g., `-Dgpl=false`), no GPL-licensed library is linked into `libtinydvd_core`.
 
-External tools invoked only as separate CLI subprocesses (`ffmpeg`, optional `dvdbackup` and the `libdvdread` it uses, and optional `zenity`/`kdialog`) are governed by their respective licenses and are not bundled with TinyDVD.
+External tools invoked only as separate subprocesses (`ffmpeg`, optional `libdvdread` loaded only inside `scripts/tinydvd_rip.py`, and optional `zenity`/`kdialog`) are governed by their respective licenses and are not bundled with TinyDVD.
 

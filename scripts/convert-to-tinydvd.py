@@ -1876,7 +1876,7 @@ if __name__ == "__main__":
         # the drive won't hand over those sectors without authentication
         print(f"\nError: couldn't read {e.filename or 'the input'} (input/output error).", file=sys.stderr)
         print("If this is a mounted DVD, its video may be encrypted: import it with TinyDVD,\n"
-              "which rips it from the drive with dvdbackup, or rip it with dvdbackup yourself.\n"
+              "which reads it from the drive through libdvdread, or rip it first.\n"
               "Otherwise the disc may be scratched or dirty.",
               file=sys.stderr)
         sys.exit(1)

@@ -1,16 +1,16 @@
 #!/usr/bin/env python3
 """
-Tests for scratched-DVD recovery, dvdbackup error tracking, BUP fallback,
+Tests for scratched-DVD recovery, libdvdread ctypes ripper, BUP fallback,
 and converter resilience on zero-padded/corrupted synthetic media.
 """
 
 from __future__ import annotations
 
+import ctypes
 import importlib
 import json
 import os
 import shutil
-import stat
 import struct
 import subprocess
 import sys
@@ -25,6 +25,7 @@ sys.path.insert(0, SCRIPTS)
 
 import av_sync  # noqa: E402
 import tinydvd_library  # noqa: E402
+import tinydvd_rip  # noqa: E402
 
 converter = importlib.import_module("convert-to-tinydvd")
 
@@ -242,119 +243,191 @@ def test_all_zero_vts_skipped_and_rip_warnings(tmpdir: str) -> None:
     print("  - VTS_01 converted, all-zero VTS_02 skipped, rip_warnings written only when supplied: OK")
 
 
-def test_dvdbackup_report_and_recovery(tmpdir: str) -> None:
-    print("Test 5: DvdBackupReport, partial-rip recovery, and mount IFO rescue")
+class _FakeLibDvdRead:
+    """In-memory mock of libdvdread's C API for testing tinydvd_rip.rip_disc()."""
 
-    # 5a. DvdBackupReport parsing
-    rep = tinydvd_library.DvdBackupReport()
-    for line in (
-        "Error reading VTS_01_2.VOB at block 12345, read error returned",
-        "padding 512 blocks",
-        "Error reading VTS_01_2.VOB at block 13000",
-        "padding single block",
-        "Error reading IFO for title set 2",
-        "Mirror of Title set 2 failed",
-    ):
-        rep.record_line(line)
+    def __init__(self, files: dict[tuple[int, int], bytes], *, fail_blocks: dict[tuple[int, int, int], int] | None = None):
+        self.files = files
+        self.fail_blocks = fail_blocks or {}
+        self._handles: dict[int, tuple[int, int, int]] = {}
+        self._next_h = 10
 
-    assert rep.padded_blocks_by_file == {"VTS_01_2.VOB": 513}, rep.padded_blocks_by_file
-    assert rep.read_errors_by_file == {"VTS_01_2.VOB": 2}, rep.read_errors_by_file
-    assert rep.failed_title_sets == [2], rep.failed_title_sets
-    assert rep.total_padded_blocks() == 513
+    def DVDOpen(self, _path: bytes) -> int:
+        return 1
+
+    def DVDClose(self, _dvd: int) -> None:
+        return None
+
+    def DVDUDFVolumeInfo(self, _dvd: int, volid, _vsz: int, _volset, _vssz: int) -> int:
+        raw = b"FAKE_DVD_LABEL"
+        ctypes.memmove(volid, raw, len(raw))
+        return 0
+
+    def DVDISOVolumeInfo(self, _dvd: int, _volid, _vsz: int, _volset, _vssz: int) -> int:
+        return -1
+
+    def DVDFileStat(self, _dvd: int, vts: int, domain: int, st_ptr) -> int:
+        data = self.files.get((vts, domain))
+        if data is None:
+            return -1
+        st = ctypes.cast(st_ptr, ctypes.POINTER(tinydvd_rip.DvdStat)).contents
+        st.size = len(data)
+        st.nr_parts = 1 if domain == tinydvd_rip.DVD_READ_TITLE_VOBS else 0
+        st.parts_size[0] = len(data)
+        return 0
+
+    def DVDOpenFile(self, _dvd: int, vts: int, domain: int) -> int:
+        if (vts, domain) not in self.files:
+            return 0
+        h = self._next_h
+        self._next_h += 1
+        self._handles[h] = (vts, domain, 0)
+        return h
+
+    def DVDCloseFile(self, h: int) -> None:
+        self._handles.pop(h, None)
+
+    def DVDFileSeek(self, h: int, off: int) -> int:
+        vts, domain, _ = self._handles[h]
+        self._handles[h] = (vts, domain, off)
+        return off
+
+    def DVDFileSize(self, h: int) -> int:
+        vts, domain, _ = self._handles[h]
+        return len(self.files[(vts, domain)]) // SECTOR_SIZE
+
+    def DVDReadBytes(self, h: int, buf, nbytes: int) -> int:
+        vts, domain, pos = self._handles[h]
+        data = self.files[(vts, domain)][pos:pos + nbytes]
+        ctypes.memmove(buf, data, len(data))
+        self._handles[h] = (vts, domain, pos + len(data))
+        return len(data)
+
+    def DVDReadBlocks(self, h: int, block_off: int, count: int, buf) -> int:
+        vts, domain, _ = self._handles[h]
+        data = self.files[(vts, domain)]
+        if (vts, domain, block_off) in self.fail_blocks:
+            good = self.fail_blocks[(vts, domain, block_off)]
+            if good > 0:
+                chunk = data[block_off * SECTOR_SIZE:(block_off + good) * SECTOR_SIZE]
+                ctypes.memmove(buf, chunk, len(chunk))
+            return good
+        chunk = data[block_off * SECTOR_SIZE:(block_off + count) * SECTOR_SIZE]
+        ctypes.memmove(buf, chunk, len(chunk))
+        return len(chunk) // SECTOR_SIZE
+
+
+def test_libdvdread_ripper(tmpdir: str) -> None:
+    print("Test 5: libdvdread ctypes ripper (.BUP fallback, partial read padding, per-VTS survival)")
+    vmg = _make_ifo(b"DVDVIDEO-VMG", num_vts=4)
+    vts1_ifo = _make_ifo(b"DVDVIDEO-VTS")
+    vts2_bup = _make_ifo(b"DVDVIDEO-VTS")
+    vts4_ifo = _make_ifo(b"DVDVIDEO-VTS")
+
+    vts1_vob = b"".join(bytes([i % 251]) * SECTOR_SIZE for i in range(6))
+    vts2_vob = b"B" * (3 * SECTOR_SIZE)
+    vts4_vob = b"D" * (2 * SECTOR_SIZE)
+
+    # 5a. VTS 1 has a partial read error at block 0 (2 good blocks, rest of chunk zero-padded).
+    #     VTS 2 has unreadable .IFO but valid .BUP + VOB (must rescue BOTH IFO and VOB).
+    #     VTS 3 has neither .IFO nor .BUP (must record failure and keep ripping VTS 4).
+    #     VTS 4 is intact.
+    fake = _FakeLibDvdRead(
+        files={
+            (0, tinydvd_rip.DVD_READ_INFO_FILE): vmg,
+            (1, tinydvd_rip.DVD_READ_INFO_FILE): vts1_ifo,
+            (1, tinydvd_rip.DVD_READ_TITLE_VOBS): vts1_vob,
+            # (2, INFO_FILE) intentionally missing!
+            (2, tinydvd_rip.DVD_READ_INFO_BACKUP_FILE): vts2_bup,
+            (2, tinydvd_rip.DVD_READ_TITLE_VOBS): vts2_vob,
+            # VTS 3 completely unreadable
+            (4, tinydvd_rip.DVD_READ_INFO_FILE): vts4_ifo,
+            (4, tinydvd_rip.DVD_READ_TITLE_VOBS): vts4_vob,
+        },
+        fail_blocks={(1, tinydvd_rip.DVD_READ_TITLE_VOBS, 0): 2},
+    )
+    out_a = os.path.join(tmpdir, "rip_fake")
+    logs: list[str] = []
+    report_dict = tinydvd_rip.rip_disc("/dev/fake", out_a, lib=fake, log=logs.append, chunk_blocks=4)
+    vts_dir = os.path.join(out_a, "VIDEO_TS")
+
+    assert any(l == "[title] FAKE_DVD_LABEL" for l in logs), logs
+    assert any(l.startswith("[progress] ") for l in logs), logs
+    assert any(l.startswith("[rip-report] ") for l in logs), logs
+
+    # VTS 1: first 2 blocks intact, next 2 blocks zero-padded, last 2 blocks intact.
+    got_vts1 = open(os.path.join(vts_dir, "VTS_01_1.VOB"), "rb").read()
+    assert got_vts1[:2 * SECTOR_SIZE] == vts1_vob[:2 * SECTOR_SIZE]
+    assert got_vts1[2 * SECTOR_SIZE:4 * SECTOR_SIZE] == b"\x00" * (2 * SECTOR_SIZE)
+    assert got_vts1[4 * SECTOR_SIZE:] == vts1_vob[4 * SECTOR_SIZE:]
+
+    # VTS 2: rescued from .BUP, including its VOB!
+    assert open(os.path.join(vts_dir, "VTS_02_0.IFO"), "rb").read() == vts2_bup
+    assert open(os.path.join(vts_dir, "VTS_02_0.BUP"), "rb").read() == vts2_bup
+    assert open(os.path.join(vts_dir, "VTS_02_1.VOB"), "rb").read() == vts2_vob
+
+    # VTS 3 skipped; VTS 4 intact
+    assert not os.path.exists(os.path.join(vts_dir, "VTS_03_0.IFO"))
+    assert open(os.path.join(vts_dir, "VTS_04_1.VOB"), "rb").read() == vts4_vob
+
+    rep = tinydvd_library.RipReport.from_dict(report_dict)
+    assert rep.padded_blocks_by_file == {"VTS_01_1.VOB": 2}, rep.padded_blocks_by_file
+    assert rep.rescued_ifos == ["VTS_02_0.IFO"], rep.rescued_ifos
+    assert rep.failed_title_sets == [3], rep.failed_title_sets
     assert rep.has_warnings()
     wlines = rep.warning_lines()
-    assert any("513 unreadable sectors" in w and "VTS_01_2.VOB" in w for w in wlines), wlines
-    assert any("Title set 2" in w for w in wlines), wlines
+    assert any("VTS_01_1.VOB" in w and "2 unreadable sectors" in w for w in wlines), wlines
+    assert any("Title set 3" in w for w in wlines), wlines
+    assert any("VTS_02_0.IFO repaired from BUP backup" in w for w in wlines), wlines
     summary = rep.short_summary()
-    assert "skipped title set 2" in summary and "513 sectors" in summary, summary
+    assert "skipped title set 3" in summary and "2 sectors" in summary and "1 IFO repaired" in summary, summary
     assert len(summary) <= 220
 
-    # 5b. Partial-rip recovery with a fake dvdbackup script
-    fake_bin = os.path.join(tmpdir, "fake_dvdbackup")
-    vmg_bytes = _make_ifo(b"DVDVIDEO-VMG", num_vts=3)
-    vts_bytes = _make_ifo(b"DVDVIDEO-VTS")
-    with open(fake_bin, "w", encoding="utf-8") as f:
-        f.write(f"""#!/usr/bin/env python3
-import os, sys
-args = sys.argv[1:]
-out_dir = args[args.index("-o") + 1]
-disc_dir = os.path.join(out_dir, "TEST_DISC", "VIDEO_TS")
-os.makedirs(disc_dir, exist_ok=True)
-if "-M" in args:
-    open(os.path.join(disc_dir, "VIDEO_TS.IFO"), "wb").write({vmg_bytes!r})
-    open(os.path.join(disc_dir, "VIDEO_TS.BUP"), "wb").write({vmg_bytes!r})
-    open(os.path.join(disc_dir, "VTS_01_0.IFO"), "wb").write({vts_bytes!r})
-    open(os.path.join(disc_dir, "VTS_01_1.VOB"), "wb").write(b"V" * 4096)
-    # Leave a broken 0-byte IFO for VTS_02
-    open(os.path.join(disc_dir, "VTS_02_0.IFO"), "wb").write(b"")
-    print("Error reading IFO for title set 2", file=sys.stderr)
-    print("Mirror of Title set 2 failed", file=sys.stderr)
-    sys.exit(1)
-if "-T" in args:
-    t = int(args[args.index("-T") + 1])
-    if t == 3:
-        open(os.path.join(disc_dir, "VTS_03_0.IFO"), "wb").write({vts_bytes!r})
-        open(os.path.join(disc_dir, "VTS_03_1.VOB"), "wb").write(b"W" * 4096)
-        sys.exit(0)
-sys.exit(1)
-""")
-    os.chmod(fake_bin, os.stat(fake_bin).st_mode | stat.S_IXUSR)
-
-    lib_dir = os.path.join(tmpdir, "lib")
-    os.makedirs(lib_dir)
-    lib = tinydvd_library.TinyDVDLibrary(lib_dir)
+    # 5b. Total failure (neither VIDEO_TS.IFO nor VIDEO_TS.BUP readable)
+    dead = _FakeLibDvdRead(files={})
+    out_b = os.path.join(tmpdir, "rip_dead")
+    raised = False
     try:
-        rip_tmp = os.path.join(tmpdir, "rip_a")
-        os.makedirs(rip_tmp)
-        rep_a = tinydvd_library.DvdBackupReport()
+        tinydvd_rip.rip_disc("/dev/fake", out_b, lib=dead, log=lambda _s: None)
+    except RuntimeError as exc:
+        msg = str(exc).lower()
+        assert "scratched" in msg or "unreadable" in msg, f"unexpected error: {exc}"
+        raised = True
+    assert raised, "expected RuntimeError when VIDEO_TS.IFO and BUP are unreadable"
 
-        def on_line_a(s: str) -> None:
-            rep_a.record_line(s)
-
-        rip_dir = lib._run_dvdbackup_with_recovery(fake_bin, "/dev/nonexistent", rip_tmp, "TEST_DISC", on_line_a, rep_a)
-        vts_dir = os.path.join(rip_dir, "VIDEO_TS")
-        assert os.path.isfile(os.path.join(vts_dir, "VTS_01_1.VOB"))
-        assert os.path.isfile(os.path.join(vts_dir, "VTS_03_1.VOB"))
-        assert not os.path.exists(os.path.join(vts_dir, "VTS_02_0.IFO")), "broken 0-byte VTS_02_0.IFO should be removed"
-        assert rep_a.failed_title_sets == [2], rep_a.failed_title_sets
-
-        # 5c. Complete failure raises RuntimeError mentioning scratched/unreadable
-        fail_bin = os.path.join(tmpdir, "fail_dvdbackup")
-        with open(fail_bin, "w", encoding="utf-8") as f:
-            f.write("#!/usr/bin/env python3\nimport sys\nprint('Mirror of DVD failed', file=sys.stderr)\nsys.exit(1)\n")
-        os.chmod(fail_bin, os.stat(fail_bin).st_mode | stat.S_IXUSR)
-        rip_tmp_b = os.path.join(tmpdir, "rip_b")
-        os.makedirs(rip_tmp_b)
-        rep_b = tinydvd_library.DvdBackupReport()
-        raised = False
-        try:
-            lib._run_dvdbackup_with_recovery(fail_bin, "/dev/nonexistent", rip_tmp_b, "BAD_DISC", rep_b.record_line, rep_b)
-        except RuntimeError as exc:
-            msg = str(exc).lower()
-            assert "scratched" in msg or "unreadable" in msg, f"unexpected error: {exc}"
-            raised = True
-        assert raised, "expected RuntimeError on total rip failure"
-    finally:
-        lib.destroy()
-
-    # 5d. _rescue_ifos_from_mount
-    fake_mount = os.path.join(tmpdir, "mount")
-    os.makedirs(os.path.join(fake_mount, "VIDEO_TS"))
-    with open(os.path.join(fake_mount, "VIDEO_TS", "VIDEO_TS.BUP"), "wb") as f:
-        f.write(vmg_bytes)
-    with open(os.path.join(fake_mount, "VIDEO_TS", "VTS_01_0.BUP"), "wb") as f:
-        f.write(vts_bytes)
-    target_vts = os.path.join(tmpdir, "rescue_vts")
-    os.makedirs(target_vts)
-    with open(os.path.join(target_vts, "VTS_01_0.IFO"), "wb") as f:
-        f.write(b"\x00" * SECTOR_SIZE)
-    rep_c = tinydvd_library.DvdBackupReport()
-    rescued = tinydvd_library._rescue_ifos_from_mount(fake_mount, target_vts, rep_c)
-    assert rescued == ["VIDEO_TS.IFO", "VTS_01_0.IFO"], rescued
-    assert open(os.path.join(target_vts, "VIDEO_TS.IFO"), "rb").read() == vmg_bytes
-    assert open(os.path.join(target_vts, "VTS_01_0.IFO"), "rb").read() == vts_bytes
-    assert rep_c.rescued_ifos == ["VIDEO_TS.IFO", "VTS_01_0.IFO"]
-    print("  - DvdBackupReport, -T recovery, fatal failure error, and mount BUP rescue: OK")
+    # 5c. Real libdvdread CLI subprocess test against a synthetic VIDEO_TS folder
+    if tinydvd_rip.find_libdvdread():
+        src_dvd = os.path.join(tmpdir, "real_src")
+        src_vts = os.path.join(src_dvd, "VIDEO_TS")
+        os.makedirs(src_vts)
+        with open(os.path.join(src_vts, "VIDEO_TS.IFO"), "wb") as f:
+            f.write(_make_ifo(b"DVDVIDEO-VMG", num_vts=1))
+        with open(os.path.join(src_vts, "VIDEO_TS.BUP"), "wb") as f:
+            f.write(_make_ifo(b"DVDVIDEO-VMG", num_vts=1))
+        with open(os.path.join(src_vts, "VTS_01_0.IFO"), "wb") as f:
+            f.write(vts1_ifo)
+        with open(os.path.join(src_vts, "VTS_01_0.BUP"), "wb") as f:
+            f.write(vts1_ifo)
+        with open(os.path.join(src_vts, "VTS_01_1.VOB"), "wb") as f:
+            f.write(vts1_vob)
+        out_real = os.path.join(tmpdir, "rip_real")
+        res = subprocess.run(
+            [sys.executable, os.path.join(SCRIPTS, "tinydvd_rip.py"), src_dvd, out_real],
+            capture_output=True, text=True, stdin=subprocess.DEVNULL,
+        )
+        assert res.returncode == 0, f"tinydvd_rip.py failed:\n{res.stdout}\n{res.stderr}"
+        real_lines = res.stdout.splitlines()
+        assert any(l.startswith("[progress] ") for l in real_lines), real_lines
+        rep_lines = [l for l in real_lines if l.startswith("[rip-report] ")]
+        assert len(rep_lines) == 1, real_lines
+        real_rep = json.loads(rep_lines[0][len("[rip-report] "):])
+        assert real_rep["failed_title_sets"] == []
+        assert real_rep["padded_blocks_by_file"] == {}
+        assert open(os.path.join(out_real, "VIDEO_TS", "VTS_01_1.VOB"), "rb").read() == vts1_vob
+        assert open(os.path.join(out_real, "VIDEO_TS", "VTS_01_0.IFO"), "rb").read() == vts1_ifo
+        print("  - fake libdvdread + real libdvdread CLI mirror: OK")
+    else:
+        print("  - fake libdvdread: OK (skipping real libdvdread CLI test; libdvdread not installed)")
 
 
 def main() -> int:
@@ -367,7 +440,7 @@ def main() -> int:
         test_segmented_videoless_segment(tmpdir)
         test_ifo_bup_fallback(tmpdir)
         test_all_zero_vts_skipped_and_rip_warnings(tmpdir)
-        test_dvdbackup_report_and_recovery(tmpdir)
+        test_libdvdread_ripper(tmpdir)
     print("All damaged disc recovery tests passed!")
     return 0
 

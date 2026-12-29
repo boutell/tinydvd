@@ -24,7 +24,7 @@ explain_package_sudo() {
         echo "package manager ($1), which needs administrator rights, so sudo may ask"
         echo "for your password. It installs a C compiler, CMake, pkg-config, ffmpeg, Python,"
         echo "the development files for mpv, SDL2, OpenGL, Cairo, Pango and zlib, and"
-        echo "dvdbackup where your distribution has it. To install packages yourself"
+        echo "libdvdread where your distribution has it. To install packages yourself"
         echo "instead, press Ctrl-C now (the README lists the exact commands)."
         echo ""
     fi
@@ -72,11 +72,15 @@ main() {
                 echo "Refreshing apt package lists and installing packages (may require sudo)..."
                 explain_package_sudo apt-get
                 $SUDO apt-get update
+                DVDREAD_PKG="libdvdread8"
+                if apt-cache show libdvdread8t64 >/dev/null 2>&1; then
+                    DVDREAD_PKG="libdvdread8t64"
+                fi
                 $SUDO apt-get install -y \
                     build-essential \
                     cmake \
                     pkg-config \
-                    dvdbackup \
+                    "$DVDREAD_PKG" \
                     libmpv-dev \
                     libsdl2-dev \
                     libgl1-mesa-dev \
@@ -94,7 +98,7 @@ main() {
                     gcc-c++ \
                     cmake \
                     pkgconf-pkg-config \
-                    dvdbackup \
+                    libdvdread \
                     mpv-libs-devel \
                     SDL2-devel \
                     mesa-libGL-devel \
@@ -110,7 +114,7 @@ main() {
                     base-devel \
                     cmake \
                     pkgconf \
-                    dvdbackup \
+                    libdvdread \
                     mpv \
                     sdl2 \
                     cairo \
@@ -125,7 +129,7 @@ main() {
                 echo "  - SDL2, cairo, pango (development headers and libraries)"
                 echo "  - ffmpeg with libx264 support"
                 echo "  - python3 (>= 3.8)"
-                echo "  - Optional (for physical optical drive ripping): dvdbackup"
+                echo "  - Optional (for physical optical drive ripping): libdvdread"
                 exit 1
             fi
             ;;
@@ -144,10 +148,11 @@ main() {
     pkg-config --modversion sdl2 || echo "Warning: sdl2 pkg-config not found"
     pkg-config --modversion cairo || echo "Warning: cairo pkg-config not found"
     pkg-config --modversion pangocairo || echo "Warning: pangocairo pkg-config not found"
-    if command -v dvdbackup >/dev/null 2>&1; then
-        echo "dvdbackup (optional): $(dvdbackup --version 2>&1 | head -n 1)"
+    if python3 -c 'import ctypes.util, sys; sys.exit(0 if ctypes.util.find_library("dvdread") else 1)' >/dev/null 2>&1 \
+        || [ -e /opt/homebrew/lib/libdvdread.dylib ] || [ -e /usr/local/lib/libdvdread.dylib ]; then
+        echo "libdvdread (optional): found"
     else
-        echo "Optional dvdbackup not installed (only needed to import a disc from a drive; .tdvd playback, VIDEO_TS folders and .iso images work without it)."
+        echo "Optional libdvdread not found (only needed to import a disc from a drive; .tdvd playback, VIDEO_TS folders and .iso images work without it)."
     fi
     ffmpeg -version | head -n 1 || echo "Warning: ffmpeg not found"
     cmake --version | head -n 1 || echo "Warning: cmake not found"

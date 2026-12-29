@@ -516,6 +516,108 @@ static void test_bov_synthetic(void) {
     cleanup_temp_dir(dir);
     printf("Synthetic BOV / Forced SPU / UOP tests: OK\n");
 }
+
+static void run_missing_vts_case(const char *label, bool include_menu, const char *expected_video) {
+    char dir[] = "/tmp/tinydvd_miss_test_XXXXXX";
+    assert(mkdtemp(dir) != NULL);
+
+    /* VIDEO_TS.IFO: 2 titles (TT 1 -> VTS 1, TT 2 -> VTS 2 which is missing).
+     * First Play jumps directly to TT 2 (missing VTS 2). */
+    uint8_t vmg[6144];
+    memset(vmg, 0, sizeof(vmg));
+    memcpy(vmg, "DVDVIDEO-VMG", 12);
+    put_be32(vmg + 0x84, 0x400);
+    put_be32(vmg + 0xC4, 1);
+    put_be32(vmg + 0xC8, 2);
+    static const uint8_t fp_pre[8] = {0x30, 0x02, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00}; /* JumpTT 2 */
+    uint32_t dummy0 = 0; uint8_t zero = 0; uint16_t v1 = 1;
+    write_pgc_block(vmg, 0x400, 0, 0, fp_pre, 1, NULL, 0, NULL, 0, &dummy0, &dummy0, &zero, &zero, &v1, &zero);
+    put_be16(vmg + 2048, 2);
+    put_be16(vmg + 2048 + 8 + 2, 1);
+    vmg[2048 + 8 + 6] = 1; vmg[2048 + 8 + 7] = 1;
+    put_be16(vmg + 2048 + 8 + 12 + 2, 1);
+    vmg[2048 + 8 + 12 + 6] = 2; vmg[2048 + 8 + 12 + 7] = 1;
+    put_be16(vmg + 4096, 1);
+    put_be32(vmg + 4096 + 8 + 4, 16);
+    put_be16(vmg + 4112, 1);
+    vmg[4112 + 8] = 0x82;
+    put_be32(vmg + 4112 + 8 + 4, 16);
+    write_pgc_block(vmg, 4128, 0, 0, NULL, 0, NULL, 0, NULL, 0, &dummy0, &dummy0, &zero, &zero, &v1, &zero);
+
+    char p[1024];
+    snprintf(p, sizeof(p), "%s/VIDEO_TS.IFO", dir);
+    FILE *f = fopen(p, "wb"); assert(f && fwrite(vmg, 1, sizeof(vmg), f) == sizeof(vmg)); fclose(f);
+
+    /* VTS_01_0.IFO: 1 menu PGC (root menu, 1 cell, still=0xFF) + 1 title PGC (1 cell) */
+    uint8_t vts[8192];
+    memset(vts, 0, sizeof(vts));
+    memcpy(vts, "DVDVIDEO-VTS", 12);
+    put_be32(vts + 0xC8, 1);
+    put_be32(vts + 0xCC, 2);
+    put_be32(vts + 0xD0, 3);
+    put_be16(vts + 2048, 1);
+    put_be32(vts + 2048 + 4, 15);
+    put_be32(vts + 2048 + 8, 12);
+    put_be16(vts + 2048 + 12, 1);
+    put_be16(vts + 2048 + 14, 1);
+
+    put_be16(vts + 4096, 1);
+    vts[4096 + 8] = 0x81; put_be32(vts + 4096 + 8 + 4, 16);
+    uint32_t fsec = 0, lsec = 1; uint8_t st0 = 0, st255 = 255, cc0 = 0, c1 = 1; uint16_t vid1 = 1;
+    write_pgc_block(vts, 4096 + 16, 1, 0, NULL, 0, NULL, 0, NULL, 0, &fsec, &lsec, &st0, &cc0, &vid1, &c1);
+
+    put_be16(vts + 6144, 1); put_be32(vts + 6144 + 8 + 4, 16);
+    put_be16(vts + 6160, 1); vts[6160 + 8] = 0x83; put_be32(vts + 6160 + 8 + 4, 16);
+    write_pgc_block(vts, 6176, 1, 0, NULL, 0, NULL, 0, NULL, 0, &fsec, &lsec, &st255, &cc0, &vid1, &c1);
+
+    snprintf(p, sizeof(p), "%s/VTS_01_0.IFO", dir);
+    f = fopen(p, "wb"); assert(f && fwrite(vts, 1, sizeof(vts), f) == sizeof(vts)); fclose(f);
+
+    /* Companion MVOBs and dummy MP4s */
+    if (include_menu) {
+        snprintf(p, sizeof(p), "%s/VTS_01_0.mvob", dir);
+        f = fopen(p, "wb"); assert(f != NULL);
+        write_nv_pck(f, 0, 1, 1, 0, 0, 0, false);
+        write_vref_sector(f, 0, 0ULL, 500000000U);
+        fclose(f);
+        snprintf(p, sizeof(p), "%s/VTS_01_0_VIDEO.mp4", dir);
+        f = fopen(p, "wb"); assert(f && fwrite("MP4", 1, 3, f) == 3); fclose(f);
+    }
+    snprintf(p, sizeof(p), "%s/VTS_01_1.mvob", dir);
+    f = fopen(p, "wb"); assert(f != NULL);
+    write_nv_pck(f, 0, 1, 1, 0, 0, 0, false);
+    write_vref_sector(f, 0, 0ULL, 500000000U);
+    fclose(f);
+    snprintf(p, sizeof(p), "%s/VTS_01_VIDEO.mp4", dir);
+    f = fopen(p, "wb"); assert(f && fwrite("MP4", 1, 3, f) == 3); fclose(f);
+
+    memset(&obs, 0, sizeof(obs));
+    pthread_mutex_init(&obs.lock, NULL);
+    obs.seek_pts = -1;
+    spu_compositor_t *spu = spu_compositor_create();
+    assert(spu != NULL);
+    dvd_vm_bridge_t *vm = dvd_vm_bridge_init(dir, NULL, spu);
+    assert(vm != NULL);
+    dvd_vm_bridge_set_event_callback(vm, on_event, NULL);
+    assert(dvd_vm_bridge_start(vm));
+
+    EXPECT(wait_until(playing, expected_video), "%s: expected fallback to %s, got %s",
+           label, expected_video, snapshot().video);
+    EXPECT(strstr(snapshot().osd, "Skipped missing title set 2") != NULL,
+           "%s: expected OSD mentioning missing title set 2, got \"%s\"", label, snapshot().osd);
+    EXPECT(dvd_vm_bridge_is_running(vm), "%s: VM exited instead of recovering", label);
+
+    dvd_vm_bridge_stop(vm);
+    dvd_vm_bridge_destroy(vm);
+    spu_compositor_destroy(spu);
+    cleanup_temp_dir(dir);
+    printf("Missing VTS fallback (%s -> %s): OK\n", label, expected_video);
+}
+
+static void test_missing_vts_fallback(void) {
+    run_missing_vts_case("with menu", true, MENU_VIDEO);
+    run_missing_vts_case("no menu", false, TITLE_VIDEO);
+}
 /* Counts visible overlay pixels inside a button's rectangle */
 static int visible_in(spu_compositor_t *spu, int x0, int y0, int x1, int y1) {
     int w = 0, h = 0;
@@ -663,6 +765,7 @@ int main(int argc, char **argv) {
     if (argc <= 1 && getenv("TINYDVD_FAST_TEST") == NULL) {
         test_bov_synthetic();
     }
+    test_missing_vts_fallback();
     printf("All DVD VM tests passed!\n");
     return 0;
 }
