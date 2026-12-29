@@ -189,18 +189,19 @@ def _insert_nal(sample: bytes, nal: bytes, length_size: int) -> bytes:
 # -- Fragmented MP4 -------------------------------------------------------
 
 
-def _track_defaults(moov: bytes) -> tuple[int, int]:
-    """(NAL length size, trex default sample duration) from a single-track moov."""
+def _track_defaults(moov: bytes) -> tuple[int, int, int]:
+    """(NAL length size, trex default sample duration, trex default sample size) from a single-track moov."""
     a = moov.find(b"avcC")
     if a < 4:
         raise ValueError("not an H.264 track")
     length_size = (moov[a + 8] & 3) + 1
     t = moov.find(b"trex")
-    default_duration = struct.unpack(">I", moov[t + 16:t + 20])[0] if t >= 4 else 0
-    return length_size, default_duration
+    default_duration = struct.unpack(">I", moov[t + 16:t + 20])[0] if (t >= 4 and t + 20 <= len(moov)) else 0
+    default_size = struct.unpack(">I", moov[t + 20:t + 24])[0] if (t >= 4 and t + 24 <= len(moov)) else 0
+    return length_size, default_duration, default_size
 
 
-def _parse_fragment(frag: bytes, default_duration: int) -> dict:
+def _parse_fragment(frag: bytes, default_duration: int, default_size: int = 0) -> dict:
     """
     The samples of one moof + mdat fragment, as split_video's muxer writes
     them. frag needs only the moof and the mdat's header.
@@ -231,17 +232,23 @@ def _parse_fragment(frag: bytes, default_duration: int) -> dict:
     if tf_flags & 0x8:
         default_duration = struct.unpack(">I", frag[q:q + 4])[0]
         q += 4
+    tfhd_size_at = None
+    if tf_flags & 0x10:
+        tfhd_size_at = q
+        default_size = struct.unpack(">I", frag[q:q + 4])[0]
+        q += 4
 
     p = tfdt[1]
     dts = struct.unpack(">Q", frag[p + 12:p + 20])[0] if frag[p + 8] == 1 else \
         struct.unpack(">I", frag[p + 12:p + 16])[0]
 
-    p = truns[0][1]
+    _, trun_pos, trun_size = truns[0]
+    p = trun_pos
     version = frag[p + 8]
     flags = struct.unpack(">I", frag[p + 8:p + 12])[0] & 0xFFFFFF
-    if not flags & 0x200 or not flags & 0x1:
-        raise ValueError("track run without sample sizes or data offset")
     count = struct.unpack(">I", frag[p + 12:p + 16])[0]
+    if not (flags & 0x1) or (not (flags & 0x200) and count > 0 and default_size <= 0):
+        raise ValueError("track run without sample sizes or data offset")
     q = p + 16
     data_offset = struct.unpack(">i", frag[q:q + 4])[0]
     q += 4
@@ -255,9 +262,13 @@ def _parse_fragment(frag: bytes, default_duration: int) -> dict:
         if flags & 0x100:
             duration = struct.unpack(">I", frag[q:q + 4])[0]
             q += 4
-        size_at = q
-        size = struct.unpack(">I", frag[q:q + 4])[0]
-        q += 4
+        if flags & 0x200:
+            size_at = q
+            size = struct.unpack(">I", frag[q:q + 4])[0]
+            q += 4
+        else:
+            size_at = None
+            size = default_size
         if flags & 0x400:
             q += 4
         if flags & 0x800:
@@ -266,9 +277,21 @@ def _parse_fragment(frag: bytes, default_duration: int) -> dict:
         samples.append({"pts": dts + cto, "offset": offset, "size": size, "size_at": size_at})
         offset += size
         dts += duration
-    if not samples or samples[0]["offset"] != mdat_pos + 8 or offset > mdat_pos + mdat_size:
+    if samples and (samples[0]["offset"] != mdat_pos + 8 or offset > mdat_pos + mdat_size):
         raise ValueError("samples aren't where expected in the fragment")
-    return {"samples": samples, "mdat_pos": mdat_pos, "mdat_end": mdat_pos + mdat_size}
+    return {
+        "samples": samples,
+        "mdat_pos": mdat_pos,
+        "mdat_end": mdat_pos + mdat_size,
+        "traf_pos": traf_pos,
+        "traf_size": traf_size,
+        "trun_pos": trun_pos,
+        "trun_size": trun_size,
+        "trun_flags": flags,
+        "trun_version": version,
+        "trun_data_offset": data_offset,
+        "tfhd_size_at": tfhd_size_at,
+    }
 
 
 def add_captions(path: str, captions: list[tuple[float, bytes]], log=print) -> int:
@@ -288,7 +311,7 @@ def add_captions(path: str, captions: list[tuple[float, bytes]], log=print) -> i
     sidx = next(((pos, size) for kind, pos, size in tinydvd_mp4._top_boxes(head) if kind == "sidx"), None)
     if not moov or not sidx:
         raise ValueError("no MP4 header or index")
-    length_size, default_duration = _track_defaults(head[moov[0]:moov[0] + moov[1]])
+    length_size, default_duration, default_size = _track_defaults(head[moov[0]:moov[0] + moov[1]])
 
     # Every frame's time, fragment by fragment, reading only the headers
     times = []  # (seconds, fragment index, sample index)
@@ -297,9 +320,11 @@ def add_captions(path: str, captions: list[tuple[float, bytes]], log=print) -> i
             f.seek(off)
             moof_size = struct.unpack(">I", f.read(4))[0]
             f.seek(off)
-            parsed = _parse_fragment(f.read(moof_size + 8), default_duration)["samples"]
+            parsed = _parse_fragment(f.read(moof_size + 8), default_duration, default_size)["samples"]
             for j, s in enumerate(parsed):
                 times.append(((s["pts"] - media_time) / timescale, i, j))
+    if not times:
+        return 0
     times.sort()
     keys = [t for t, _, _ in times]
 
@@ -331,7 +356,7 @@ def add_captions(path: str, captions: list[tuple[float, bytes]], log=print) -> i
                 src.seek(off)
                 frag = src.read(length)
                 if i in by_frag:
-                    frag = _with_captions(frag, by_frag[i], length_size, default_duration)
+                    frag = _with_captions(frag, by_frag[i], length_size, default_duration, default_size)
                 out.write(frag)
                 new_lengths.append(len(frag))
             out.seek(sidx[0])
@@ -344,17 +369,57 @@ def add_captions(path: str, captions: list[tuple[float, bytes]], log=print) -> i
     return len(wanted)
 
 
-def _with_captions(frag: bytes, captions: dict[int, bytes], length_size: int, default_duration: int) -> bytes:
+def _with_captions(frag: bytes, captions: dict[int, bytes], length_size: int,
+                   default_duration: int, default_size: int = 0) -> bytes:
     """A fragment with captions[j] put into its sample j; only sizes change."""
-    parsed = _parse_fragment(frag, default_duration)
+    parsed = _parse_fragment(frag, default_duration, default_size)
     out = bytearray(frag[:parsed["mdat_pos"]])
     payload = bytearray()
+    new_sizes = []
     for j, s in enumerate(parsed["samples"]):
         sample = frag[s["offset"]:s["offset"] + s["size"]]
         if j in captions:
             sample = _insert_nal(sample, sei_nal(captions[j]), length_size)
-            struct.pack_into(">I", out, s["size_at"], len(sample))
+        new_sizes.append(len(sample))
         payload += sample
+    trun_flags = parsed["trun_flags"]
+    tfhd_size_at = parsed["tfhd_size_at"]
+    if trun_flags & 0x200:
+        for j, s in enumerate(parsed["samples"]):
+            if j in captions:
+                struct.pack_into(">I", out, s["size_at"], new_sizes[j])
+    elif len(new_sizes) == 1 and tfhd_size_at is not None:
+        struct.pack_into(">I", out, tfhd_size_at, new_sizes[0])
+    elif new_sizes:
+        # Multi-sample default_sample_size fragment (or size came from trex):
+        # expand trun to carry explicit per-sample sizes (flag 0x200) and
+        # shift moof/traf/trun sizes and trun.data_offset accordingly.
+        trun_pos = parsed["trun_pos"]
+        trun_size = parsed["trun_size"]
+        delta = 4 * len(new_sizes)
+        new_flags = trun_flags | 0x200
+        new_trun = bytearray(
+            struct.pack(">I4sII", trun_size + delta, b"trun", (parsed["trun_version"] << 24) | new_flags, len(new_sizes))
+        )
+        new_trun += struct.pack(">i", parsed["trun_data_offset"] + delta)
+        q = trun_pos + 20
+        if trun_flags & 0x4:
+            new_trun += frag[q:q + 4]
+            q += 4
+        for new_sz in new_sizes:
+            if trun_flags & 0x100:
+                new_trun += frag[q:q + 4]
+                q += 4
+            new_trun += struct.pack(">I", new_sz)
+            if trun_flags & 0x400:
+                new_trun += frag[q:q + 4]
+                q += 4
+            if trun_flags & 0x800:
+                new_trun += frag[q:q + 4]
+                q += 4
+        out = out[:trun_pos] + new_trun + out[trun_pos + trun_size:]
+        struct.pack_into(">I", out, 0, parsed["mdat_pos"] + delta)
+        struct.pack_into(">I", out, parsed["traf_pos"], parsed["traf_size"] + delta)
     payload += frag[parsed["samples"][-1]["offset"] + parsed["samples"][-1]["size"]:parsed["mdat_end"]]
     out += struct.pack(">I4s", 8 + len(payload), b"mdat") + payload + frag[parsed["mdat_end"]:]
     return bytes(out)

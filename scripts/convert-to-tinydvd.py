@@ -556,10 +556,13 @@ def finish_video(work_mkv, output_dir, video_name):
         names = tinydvd_mp4.split_video(work_mkv, output_dir, video_name)
         print(f"[mp4] Wrote {', '.join(names)}")
         if os.path.exists(cc_file):
-            frames = tinydvd_captions.add_captions(os.path.join(output_dir, video_name),
-                                                   tinydvd_captions.load(cc_file))
-            if frames:
-                print(f"[cc] {video_name}: closed captions on {frames} frames")
+            try:
+                frames = tinydvd_captions.add_captions(os.path.join(output_dir, video_name),
+                                                       tinydvd_captions.load(cc_file))
+                if frames:
+                    print(f"[cc] {video_name}: closed captions on {frames} frames")
+            except (RuntimeError, ValueError, OSError) as e:
+                print(f"[warning] {video_name}: couldn't add closed captions ({e}); keeping video without captions")
     finally:
         for path in (work_mkv, cc_file):
             if os.path.exists(path):
