@@ -17,6 +17,7 @@
 #include <unistd.h>
 #include "dvd_vm_bridge.h"
 #include "mvob_parser.h"
+#include "player_adapter.h"
 #include "spu_compositor.h"
 
 #define MENU_VIDEO "VTS_01_0_VIDEO.mp4"
@@ -630,6 +631,66 @@ static int visible_in(spu_compositor_t *spu, int x0, int y0, int x1, int y1) {
     return n;
 }
 
+static void test_player_adapter_recovery(void) {
+    player_adapter_t a;
+    player_adapter_init(&a, NULL, NULL);
+
+    EXPECT(player_adapter_load_file(&a, "VTS_01_VIDEO.mp4", "VTS_01_VIDEO.mp4",
+                                    NULL, 0, NULL, NULL, 0) == 0,
+           "adapter recovery: load_file failed");
+    uint64_t load_seq = player_adapter_get_seq(&a);
+    player_adapter_notify_file_loaded(&a, load_seq);
+    EXPECT(player_adapter_is_ready(&a), "adapter recovery: expected ready after file_loaded");
+    EXPECT(!player_adapter_has_failed(&a), "adapter recovery: expected not failed after file_loaded");
+
+    /* Buffering holds readiness; a repeated frozen timestamp must not clear it */
+    player_adapter_notify_buffering(&a, load_seq, true);
+    EXPECT(!player_adapter_is_ready(&a), "adapter recovery: expected not ready while buffering");
+    player_adapter_notify_time_pos(&a, load_seq, 0);
+    EXPECT(!player_adapter_is_ready(&a), "adapter recovery: frozen time_pos cleared buffering");
+
+    /* Advancing playback timestamp clears buffering */
+    player_adapter_notify_time_pos(&a, load_seq, 500000000LL);
+    EXPECT(player_adapter_is_ready(&a), "adapter recovery: advancing time_pos did not clear buffering");
+
+    /* A seek clears sticky buffering/failed flags and ignores stale pre-seek events */
+    player_adapter_notify_buffering(&a, load_seq, true);
+    player_adapter_notify_failed(&a, load_seq);
+    EXPECT(player_adapter_has_failed(&a), "adapter recovery: expected failed after notify_failed");
+    EXPECT(!player_adapter_is_ready(&a), "adapter recovery: expected not ready after buffering+failed");
+
+    player_adapter_seek_exact(&a, 10000000000ULL, false);
+    uint64_t seek_seq = player_adapter_get_seq(&a);
+    EXPECT(seek_seq > load_seq, "adapter recovery: seek did not advance seq");
+    EXPECT(!player_adapter_has_failed(&a), "adapter recovery: seek did not clear failed");
+    EXPECT(player_adapter_is_seek_in_flight(&a), "adapter recovery: expected seek_in_flight");
+
+    /* Late buffering/error notifications from before the seek must be ignored */
+    player_adapter_notify_buffering(&a, load_seq, true);
+    player_adapter_notify_failed(&a, load_seq);
+    EXPECT(!player_adapter_has_failed(&a), "adapter recovery: stale notify_failed was not ignored");
+
+    player_adapter_notify_seek_completed(&a, seek_seq, 10000000000LL);
+    EXPECT(player_adapter_is_ready(&a), "adapter recovery: expected ready after seek_completed");
+    EXPECT(!player_adapter_has_failed(&a), "adapter recovery: expected not failed after seek_completed");
+
+    /* seek_completed also clears buffering and failed from the active command */
+    player_adapter_notify_buffering(&a, seek_seq, true);
+    player_adapter_notify_failed(&a, seek_seq);
+    player_adapter_notify_seek_completed(&a, seek_seq, 11000000000ULL);
+    EXPECT(player_adapter_is_ready(&a), "adapter recovery: seek_completed did not clear buffering");
+    EXPECT(!player_adapter_has_failed(&a), "adapter recovery: seek_completed did not clear failed");
+
+    /* file_loaded clears failed as well */
+    player_adapter_notify_failed(&a, seek_seq);
+    EXPECT(player_adapter_has_failed(&a), "adapter recovery: expected failed before file_loaded");
+    player_adapter_notify_file_loaded(&a, load_seq);
+    EXPECT(!player_adapter_has_failed(&a), "adapter recovery: file_loaded did not clear failed");
+
+    player_adapter_destroy(&a);
+    printf("Player adapter recovery: OK\n");
+}
+
 int main(int argc, char **argv) {
     const char *disc = (argc > 1) ? argv[1] : "tests/fixtures/TestDisc.tdvd";
     printf("=== DVD VM tests on %s ===\n", disc);
@@ -766,6 +827,7 @@ int main(int argc, char **argv) {
         test_bov_synthetic();
     }
     test_missing_vts_fallback();
+    test_player_adapter_recovery();
     printf("All DVD VM tests passed!\n");
     return 0;
 }

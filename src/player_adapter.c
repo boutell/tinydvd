@@ -90,6 +90,8 @@ void player_adapter_seek_exact(player_adapter_t *a, uint64_t pts_nanos, bool pau
     a->pts_nanos = pts_nanos;
     a->paused = paused;
     a->ended = false;
+    a->buffering = false;
+    a->failed = false;
     a->progress_nanos = now_nanos();
     if (a->file_loaded) {
         a->seek_pending = false;
@@ -180,6 +182,7 @@ void player_adapter_notify_file_loaded(player_adapter_t *a, uint64_t seq) {
     pthread_mutex_lock(&a->lock);
     if (!is_stale(seq, a->load_seq)) {
         a->file_loaded = true;
+        a->failed = false;
         a->progress_nanos = now_nanos();
         if (a->seek_pending) {
             a->seek_pending = false;
@@ -197,6 +200,8 @@ void player_adapter_notify_seek_completed(player_adapter_t *a, uint64_t seq, int
     pthread_mutex_lock(&a->lock);
     if (!is_stale(seq, a->seek_seq) && a->file_loaded && !a->seek_pending) {
         a->seek_in_flight = false;
+        a->buffering = false;
+        a->failed = false;
         a->progress_nanos = now_nanos();
         if (pts_nanos >= 0) a->pts_nanos = (uint64_t)pts_nanos;
     }
@@ -212,7 +217,13 @@ static bool settled_locked(player_adapter_t *a, uint64_t seq) {
 void player_adapter_notify_time_pos(player_adapter_t *a, uint64_t seq, int64_t pts_nanos) {
     if (!a || pts_nanos < 0) return;
     pthread_mutex_lock(&a->lock);
-    if (settled_locked(a, seq)) a->pts_nanos = (uint64_t)pts_nanos;
+    if (settled_locked(a, seq)) {
+        if ((uint64_t)pts_nanos != a->pts_nanos) {
+            a->buffering = false;
+            a->failed = false;
+        }
+        a->pts_nanos = (uint64_t)pts_nanos;
+    }
     pthread_mutex_unlock(&a->lock);
 }
 
@@ -235,6 +246,11 @@ static bool current_load_locked(player_adapter_t *a, uint64_t seq) {
     return !is_stale(seq, a->load_seq);
 }
 
+/* Reports about the active load or seek (not superseded by a newer command) */
+static bool current_command_locked(player_adapter_t *a, uint64_t seq) {
+    return !is_stale(seq, a->load_seq) && !is_stale(seq, a->seek_seq);
+}
+
 void player_adapter_notify_progress(player_adapter_t *a, uint64_t seq) {
     if (!a) return;
     pthread_mutex_lock(&a->lock);
@@ -245,7 +261,7 @@ void player_adapter_notify_progress(player_adapter_t *a, uint64_t seq) {
 void player_adapter_notify_buffering(player_adapter_t *a, uint64_t seq, bool buffering) {
     if (!a) return;
     pthread_mutex_lock(&a->lock);
-    if (current_load_locked(a, seq)) {
+    if (current_command_locked(a, seq)) {
         if (buffering && !a->buffering) a->progress_nanos = now_nanos();
         a->buffering = buffering;
     }
@@ -255,6 +271,6 @@ void player_adapter_notify_buffering(player_adapter_t *a, uint64_t seq, bool buf
 void player_adapter_notify_failed(player_adapter_t *a, uint64_t seq) {
     if (!a) return;
     pthread_mutex_lock(&a->lock);
-    if (current_load_locked(a, seq)) a->failed = true;
+    if (current_command_locked(a, seq)) a->failed = true;
     pthread_mutex_unlock(&a->lock);
 }

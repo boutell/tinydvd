@@ -1202,14 +1202,14 @@
         p.then(() => {
           hidePlayOverlay();
           updatePlayPauseBtn();
-          sendWS({ type: 'client_playback', state: 'playing', pts: video.currentTime });
+          sendWS({ type: 'client_playback', state: 'playing', pts: video.currentTime, seq: currentSeq });
         }).catch(err => {
           // AbortError just means a newer load or seek took over
           if (err.name === 'AbortError') return;
           reportProblem(`Playback didn't start (${err.name}); asking the viewer to tap`);
           showPlayOverlay();
           updatePlayPauseBtn();
-          sendWS({ type: 'client_playback', state: 'paused', pts: video.currentTime });
+          sendWS({ type: 'client_playback', state: 'paused', pts: video.currentTime, seq: currentSeq });
         });
       }
     }
@@ -1240,7 +1240,14 @@
     let videoSettled = true;
     let spinnerTimer = null;
     let bufferingReported = false;
+    let bufferingPts = -1;
     let lastProgressSent = 0;
+    function clearBuffering() {
+      if (!bufferingReported) return;
+      bufferingReported = false;
+      bufferingPts = -1;
+      sendWS({ type: 'buffering', buffering: false, seq: currentSeq });
+    }
     function setSettled(settled) {
       videoSettled = settled;
       canvas.style.visibility = settled ? 'visible' : 'hidden';
@@ -1254,8 +1261,7 @@
     function settleIfReady() {
       if (!video.seeking && pendingSeekPts === null && video.readyState >= 2) setSettled(true);
       if (bufferingReported && video.readyState >= 3) {
-        bufferingReported = false;
-        sendWS({ type: 'buffering', buffering: false, seq: currentSeq });
+        clearBuffering();
       }
     }
     // While loading, tell the server data is still arriving, so it keeps
@@ -1274,11 +1280,14 @@
       if (!videoSettled || video.seeking || video.readyState < 1) return;
       setSettled(false);
       bufferingReported = true;
+      bufferingPts = video.currentTime;
       sendWS({ type: 'buffering', buffering: true, seq: currentSeq });
     });
     video.addEventListener('loadeddata', settleIfReady);
+    video.addEventListener('canplaythrough', settleIfReady);
     video.addEventListener('error', () => {
       if (!video.getAttribute('src')) return;
+      if (hls) hlsNeedsReload = true;
       setSettled(true);
       showOSD("Couldn't load this part of the disc");
       reportProblem(`Video error ${video.error ? video.error.code : '?'}${video.error && video.error.message ? ': ' + video.error.message : ''}`);
@@ -1312,6 +1321,11 @@
     });
     video.addEventListener('timeupdate', () => {
       if (!video.paused && !video.ended && !video.seeking) {
+        if (bufferingReported && (video.readyState >= 3 ||
+            (bufferingPts >= 0 && Math.abs(video.currentTime - bufferingPts) > 0.05))) {
+          clearBuffering();
+          setSettled(true);
+        }
         sendWS({ type: 'time_update', pts: video.currentTime, seq: currentSeq });
       }
     });
@@ -1328,6 +1342,9 @@
     // downloads only a few seconds of video, and only the audio track being
     // heard. Safari plays HLS itself; elsewhere hls.js feeds the same <video>.
     let hls = null;
+    let hlsNeedsReload = false;
+    let lastHlsRecoveryAt = 0;
+    let lastHlsRecoveryPts = -1;
     let wantedAudioTrack = 1;  // the disc's audio stream, 1-based
     let wantedSubtitleTrack = 0; // 0=off, -1=line21, 1..N=auto subtitle index
     // On iPhone and iPad every browser is Safari underneath, and its own HLS
@@ -1399,37 +1416,61 @@
     if (video.textTracks && video.textTracks.addEventListener) {
       video.textTracks.addEventListener('addtrack', applySubtitleTrack);
     }
+    function attachHls(src, startPts) {
+      if (hls) {
+        hls.destroy();
+        hls = null;
+      }
+      bufferingReported = false;
+      bufferingPts = -1;
+      hlsNeedsReload = false;
+      if (startPts !== null && startPts !== undefined && isFinite(startPts) && startPts >= 0) {
+        pendingSeekPts = startPts;
+      }
+      const instance = new Hls({ maxBufferLength: 30, backBufferLength: 30 });
+      hls = instance;
+      instance.on(Hls.Events.AUDIO_TRACKS_UPDATED, applyAudioTrack);
+      instance.on(Hls.Events.FRAG_LOAD_PROGRESS, noteLoadProgress);
+      instance.on(Hls.Events.FRAG_LOADED, noteLoadProgress);
+      instance.on(Hls.Events.ERROR, (_e, data) => {
+        if (instance !== hls || !data.fatal) return;
+        if (data.type === Hls.ErrorTypes.MEDIA_ERROR && currentVideoSrc === src) {
+          const now = performance.now();
+          const resumePts = isFinite(video.currentTime) ? video.currentTime : 0;
+          if (now - lastHlsRecoveryAt > 5000 || Math.abs(resumePts - lastHlsRecoveryPts) > 3.0) {
+            lastHlsRecoveryAt = now;
+            lastHlsRecoveryPts = resumePts;
+            reportProblem(`Recovering from media error (${data.details}) at ${resumePts.toFixed(1)}s`);
+            setSettled(false);
+            attachHls(src, resumePts);
+            return;
+          }
+        }
+        hlsNeedsReload = true;
+        reportProblem(`Playback failed (hls.js): ${data.type} ${data.details}`);
+        if (currentVideoSrc === src) {
+          setSettled(true);
+          showOSD("Couldn't load this part of the disc");
+          sendWS({ type: 'video_error', seq: currentSeq });
+        }
+      });
+      instance.loadSource(src);
+      instance.attachMedia(video);
+    }
     function loadSource(msg) {
       if (hls) {
         hls.destroy();
         hls = null;
       }
+      hlsNeedsReload = false;
+      lastHlsRecoveryAt = 0;
+      lastHlsRecoveryPts = -1;
       if (useNativeHls) {
         // iPhone and iPad: the system's own HLS player
         video.src = msg.src;
         video.addEventListener('loadedmetadata', applyAudioTrack, { once: true });
       } else if (window.Hls && Hls.isSupported()) {
-        hls = new Hls({ maxBufferLength: 30, backBufferLength: 30 });
-        let recovered = false;
-        hls.on(Hls.Events.AUDIO_TRACKS_UPDATED, applyAudioTrack);
-        hls.on(Hls.Events.FRAG_LOAD_PROGRESS, noteLoadProgress);
-        hls.on(Hls.Events.FRAG_LOADED, noteLoadProgress);
-        hls.on(Hls.Events.ERROR, (_e, data) => {
-          if (!data.fatal) return;
-          if (data.type === Hls.ErrorTypes.MEDIA_ERROR && !recovered) {
-            recovered = true;
-            hls.recoverMediaError();
-            return;
-          }
-          reportProblem(`Playback failed (hls.js): ${data.type} ${data.details}`);
-          if (currentVideoSrc === msg.src) {
-            setSettled(true);
-            showOSD("Couldn't load this part of the disc");
-            sendWS({ type: 'video_error', seq: currentSeq });
-          }
-        });
-        hls.loadSource(msg.src);
-        hls.attachMedia(video);
+        attachHls(msg.src, null);
       } else if (video.canPlayType('application/vnd.apple.mpegurl')) {
         // Safari without Media Source Extensions (older iPhones)
         video.src = msg.src;
@@ -1461,8 +1502,15 @@
     function seekTo(pts, seq) {
       if (pts === undefined || pts === null) return;
       if (seq !== undefined) currentSeq = seq;
+      bufferingReported = false;
+      bufferingPts = -1;
       if (isPaused) {
         video.pause();
+      }
+      if (hlsNeedsReload && currentVideoSrc && !useNativeHls && window.Hls && Hls.isSupported()) {
+        setSettled(false);
+        attachHls(currentVideoSrc, pts);
+        return;
       }
       if (video.readyState >= 1 && isFinite(video.duration)) {
         if (seekIsPastEnd(pts)) {
@@ -1489,8 +1537,10 @@
           video.currentTime = video.duration;
           sendWS({ type: 'seek_completed', pts: video.duration, seq: currentSeq });
           reportEnded();
-        } else {
+        } else if (Math.abs(video.currentTime - target) > 0.05) {
           video.currentTime = target;
+        } else {
+          sendWS({ type: 'seek_completed', pts: video.currentTime, seq: currentSeq });
         }
       }
       if (isPaused) {
@@ -1499,8 +1549,13 @@
     });
     video.addEventListener('canplay', () => {
       if (pendingSeekPts !== null) {
-        video.currentTime = pendingSeekPts;
+        const target = pendingSeekPts;
         pendingSeekPts = null;
+        if (Math.abs(video.currentTime - target) > 0.05) {
+          video.currentTime = target;
+        } else {
+          sendWS({ type: 'seek_completed', pts: video.currentTime, seq: currentSeq });
+        }
       }
       if (isPaused) {
         video.pause();
@@ -1612,9 +1667,10 @@
           if (msg.paused !== undefined) {
             isPaused = !!msg.paused;
           }
-          if (msg.src && msg.src !== currentVideoSrc) {
+          if (msg.src && (msg.src !== currentVideoSrc || hlsNeedsReload)) {
             currentVideoSrc = msg.src;
             bufferingReported = false;
+            bufferingPts = -1;
             setSettled(false);
             wantedSubtitleTrack = 0;
             syncVideoSubtitles(msg.subtitles || []);
