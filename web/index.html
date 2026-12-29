@@ -2246,7 +2246,7 @@
         ? Math.min(100, data.progress_pct) : -1;
       if (btnOpenImport) {
         btnOpenImport.textContent = isActive
-          ? (pct >= 0 ? 'Importing DVD (' + pct + '%)...' : 'Importing DVD...')
+          ? (pct >= 0 ? 'Importing DVD (' + pct.toFixed(1) + '%)...' : 'Importing DVD...')
           : '+ Import DVD';
       }
 
@@ -2272,7 +2272,7 @@
         importElapsed.textContent = formatTime(data.elapsed_sec || 0);
         if (data.state !== 'error' && pct >= 0) {
           importBarTrack.classList.add('visible');
-          importBarFill.style.width = pct + '%';
+          importBarFill.style.width = pct.toFixed(1) + '%';
         } else {
           importBarTrack.classList.remove('visible');
         }
@@ -2629,7 +2629,7 @@
         subElapsed.textContent = formatTime(data.elapsed_sec || 0);
         if (data.state !== 'error' && pct >= 0) {
           subBarTrack.classList.add('visible');
-          subBarFill.style.width = pct + '%';
+          subBarFill.style.width = pct.toFixed(1) + '%';
         } else {
           subBarTrack.classList.remove('visible');
         }

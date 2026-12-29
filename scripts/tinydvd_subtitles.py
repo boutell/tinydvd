@@ -611,7 +611,7 @@ def generate_subtitles(
     model_name: str = DEFAULT_MODEL,
     audio_track: int = 1,
     replace_id: str = "",
-    progress_cb: Callable[[int, str], None] | None = None,
+    progress_cb: Callable[[float, str], None] | None = None,
     log_cb: Callable[[str], None] | None = None,
     cancel_check: Callable[[], bool] | None = None,
     transcribe_fn: Callable[[str, str, str], tuple] | None = None,
@@ -631,9 +631,9 @@ def generate_subtitles(
     if model_name not in SUPPORTED_MODELS:
         raise ValueError(f"Unsupported Whisper model '{model_name}' (expected one of {', '.join(SUPPORTED_MODELS)})")
 
-    def emit_progress(pct: int, msg: str) -> None:
+    def emit_progress(pct: float, msg: str) -> None:
         if progress_cb:
-            progress_cb(max(0, min(99, int(pct))), msg)
+            progress_cb(round(max(0.0, min(99.9, float(pct))), 1), msg)
 
     def emit_log(msg: str) -> None:
         if log_cb:
@@ -689,7 +689,7 @@ def generate_subtitles(
             audio_member = audio_picks[base]
             emit_log(f"[subtitles] Extracting audio from {audio_member}...")
             base_weight = (est_durations[base] / known_total) if known_total > 0 else (1.0 / len(bases))
-            base_start_pct = 5 + int(85 * (completed_dur / known_total)) if known_total > 0 else (5 + int(85 * idx / len(bases)))
+            base_start_pct = round(5.0 + 85.0 * (completed_dur / known_total), 1) if known_total > 0 else round(5.0 + 85.0 * idx / len(bases), 1)
             emit_progress(base_start_pct, f"Extracting {base} audio...")
 
             wav_path = os.path.join(tmpdir, f"{base}.wav")
@@ -716,12 +716,12 @@ def generate_subtitles(
                     overall_frac = (completed_dur + frac * est_durations[base]) / known_total
                 else:
                     overall_frac = (idx + frac) / len(bases)
-                pct = min(90, max(base_start_pct, 5 + int(85 * overall_frac)))
+                pct = min(90.0, max(base_start_pct, 5.0 + int(850 * overall_frac) / 10.0))
                 now = time.monotonic()
-                if pct > last_pct and (pct - last_pct >= 2 or now - last_emit >= 0.4):
+                if pct > last_pct and (pct - last_pct >= 0.5 or now - last_emit >= 0.4):
                     last_pct = pct
                     last_emit = now
-                    emit_progress(pct, f"Generating subtitles ({base}: {pct}%)...")
+                    emit_progress(pct, f"Generating subtitles ({base}: {pct:.1f}%)...")
 
             vts_cues[base] = segments_to_vtt(collected)
             emit_log(f"[subtitles] {base}: {len(collected)} subtitle cues (detected: {det_lang or 'unknown'})")
@@ -860,8 +860,8 @@ def main(argv: list[str] | None = None) -> int:
     if not args.target:
         parser.error("target is required unless --download-model is passed")
 
-    def on_progress(pct: int, msg: str) -> None:
-        print(f"[progress] {pct}% | {msg}", flush=True)
+    def on_progress(pct: float, msg: str) -> None:
+        print(f"[progress] {pct:.1f}% | {msg}", flush=True)
 
     def on_log(msg: str) -> None:
         print(msg, flush=True)

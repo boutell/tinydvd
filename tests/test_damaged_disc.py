@@ -11,6 +11,7 @@ import errno
 import importlib
 import json
 import os
+import re
 import shutil
 import signal
 import stat
@@ -107,6 +108,13 @@ def test_title_zero_hole(tmpdir: str) -> None:
     data[hole_start:hole_start + hole_size] = b"\x00" * hole_size
     with open(title, "wb") as f:
         f.write(data)
+
+    raw_dmg: list[dict] = []
+    converter.scan_vts_vobus([title], 30000 / 1001, damaged_out=raw_dmg)
+    assert len(raw_dmg) >= 1, "expected scan_vts_vobus to report zero-padded hole"
+    total_zero_sectors = sum(r["sectors"] for r in raw_dmg)
+    assert total_zero_sectors >= hole_size // SECTOR_SIZE, (total_zero_sectors, hole_size // SECTOR_SIZE)
+    assert 0.0 <= raw_dmg[0]["start_sec"] <= raw_dmg[0]["end_sec"] <= 6.5, raw_dmg
 
     out_dir = os.path.join(tmpdir, "out_hole")
     os.makedirs(out_dir)
@@ -358,7 +366,8 @@ def test_libdvdread_ripper(tmpdir: str) -> None:
     vts_dir = os.path.join(out_a, "VIDEO_TS")
 
     assert any(l == "[title] FAKE_DVD_LABEL" for l in logs), logs
-    assert any(l.startswith("[progress] ") for l in logs), logs
+    prog_lines = [l for l in logs if l.startswith("[progress] ")]
+    assert prog_lines and all(re.match(r"^\[progress\] \d+\.\d% \| ", l) for l in prog_lines), prog_lines
     assert any(l.startswith("[rip-report] ") for l in logs), logs
 
     # VTS 1: first 2 blocks intact, next 2 blocks zero-padded, last 2 blocks intact.
@@ -571,6 +580,99 @@ def test_cancel_during_c_call_and_sigkill_escalation() -> None:
     print("  - SIGTERM interrupts ctypes call & SIGKILL escalation works: OK")
 
 
+def test_damaged_ranges_logging_and_metadata(tmpdir: str) -> None:
+    print("[8/8] Damaged media timestamp range logging & metadata.json...")
+    # Unit test coalescing and human-readable formatting
+    merged = converter._coalesce_damaged_ranges(
+        "VTS_01",
+        [
+            {"start_sec": 3733.0, "end_sec": 3734.6, "sectors": 256, "files": ["VTS_01_4.VOB"]},
+            {"start_sec": 3737.0, "end_sec": 3738.0, "sectors": 256, "files": ["VTS_01_4.VOB", "VTS_01_5.VOB"]},
+            {"start_sec": 4100.0, "end_sec": 4100.0, "sectors": 1, "files": ["VTS_01_5.VOB"]},
+        ],
+    )
+    assert len(merged) == 2, merged
+    assert merged[0]["video"] == "VTS_01"
+    assert merged[0]["sectors"] == 512 and merged[0]["bytes"] == 512 * SECTOR_SIZE
+    assert merged[0]["files"] == ["VTS_01_4.VOB", "VTS_01_5.VOB"]
+    fmt0 = converter.format_damaged_range(merged[0])
+    assert "Damaged media in VTS_01 at 1:02:13-1:02:18" in fmt0, fmt0
+    assert "512 sectors / 1.0 MB in VTS_01_4.VOB, VTS_01_5.VOB" in fmt0, fmt0
+    fmt1 = converter.format_damaged_range(merged[1])
+    assert "Damaged media in VTS_01 at 1:08:20 (1 sector / 2.0 KB in VTS_01_5.VOB)" == fmt1, fmt1
+
+    # End-to-end test: convert a damaged disc and a clean copy
+    src_dmg = os.path.join(tmpdir, "dvd_dmg_ranges")
+    src_clean = os.path.join(tmpdir, "dvd_clean_ranges")
+    for root in (src_dmg, src_clean):
+        vts = os.path.join(root, "VIDEO_TS")
+        os.makedirs(vts)
+        with open(os.path.join(vts, "VIDEO_TS.IFO"), "wb") as f:
+            f.write(_make_ifo(b"DVDVIDEO-VMG", num_vts=1))
+        with open(os.path.join(vts, "VIDEO_TS.BUP"), "wb") as f:
+            f.write(_make_ifo(b"DVDVIDEO-VMG", num_vts=1))
+        with open(os.path.join(vts, "VTS_01_0.IFO"), "wb") as f:
+            f.write(_make_ifo(b"DVDVIDEO-VTS", num_vts=1, title_audio_count=1))
+        with open(os.path.join(vts, "VTS_01_0.BUP"), "wb") as f:
+            f.write(_make_ifo(b"DVDVIDEO-VTS", num_vts=1, title_audio_count=1))
+
+    clean_vob = os.path.join(src_clean, "VIDEO_TS", "VTS_01_1.VOB")
+    _make_dvd_mpeg(clean_vob, duration=6.0, flash_at=None)
+    raw = bytearray(open(clean_vob, "rb").read())
+    hole_sectors = 128
+    hole_size = hole_sectors * SECTOR_SIZE
+    hole_start = (len(raw) // 2) & ~(SECTOR_SIZE - 1)
+    assert hole_start + hole_size < len(raw)
+    raw[hole_start:hole_start + hole_size] = b"\x00" * hole_size
+    with open(os.path.join(src_dmg, "VIDEO_TS", "VTS_01_1.VOB"), "wb") as f:
+        f.write(raw)
+
+    # Count exact zero sectors in the damaged VOB (ffmpeg may include none outside the hole)
+    expected_zero = sum(
+        1 for off in range(0, len(raw) - SECTOR_SIZE + 1, SECTOR_SIZE)
+        if raw[off:off + SECTOR_SIZE] == b"\x00" * SECTOR_SIZE
+    )
+    assert expected_zero >= hole_sectors
+
+    out_dmg = os.path.join(tmpdir, "DamagedRanges.tdvd")
+    res = subprocess.run(
+        [
+            sys.executable,
+            os.path.join(SCRIPTS, "convert-to-tinydvd.py"),
+            "--skip-enrichment", "--crf", "30", "--preset", "veryfast",
+            src_dmg, out_dmg,
+        ],
+        capture_output=True, text=True, stdin=subprocess.DEVNULL,
+    )
+    assert res.returncode == 0, f"damaged convert failed:\n{res.stdout}\n{res.stderr}"
+    assert "[warning] Damaged media in VTS_01 at " in res.stdout, res.stdout
+    assert f"{expected_zero} sectors" in res.stdout and "VTS_01_1.VOB" in res.stdout, res.stdout
+    meta = tinydvd_archive.read_metadata(out_dmg)
+    ranges = meta.get("damaged_ranges")
+    assert isinstance(ranges, list) and len(ranges) == 1, meta
+    r0 = ranges[0]
+    assert r0["video"] == "VTS_01"
+    assert r0["sectors"] == expected_zero and r0["bytes"] == expected_zero * SECTOR_SIZE
+    assert r0["files"] == ["VTS_01_1.VOB"]
+    assert 0.0 <= r0["start_sec"] <= r0["end_sec"] <= 6.5, r0
+    assert r0["duration_sec"] == round(r0["end_sec"] - r0["start_sec"], 1)
+
+    out_clean = os.path.join(tmpdir, "CleanRanges.tdvd")
+    res_clean = subprocess.run(
+        [
+            sys.executable,
+            os.path.join(SCRIPTS, "convert-to-tinydvd.py"),
+            "--skip-enrichment", "--crf", "30", "--preset", "veryfast",
+            src_clean, out_clean,
+        ],
+        capture_output=True, text=True, stdin=subprocess.DEVNULL,
+    )
+    assert res_clean.returncode == 0, f"clean convert failed:\n{res_clean.stdout}\n{res_clean.stderr}"
+    assert "Damaged media" not in res_clean.stdout
+    assert "damaged_ranges" not in tinydvd_archive.read_metadata(out_clean)
+    print("  - damaged_ranges coalescing, warning log, and metadata.json: OK")
+
+
 def main() -> int:
     print("=== Damaged disc recovery tests ===")
     if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
@@ -584,6 +686,7 @@ def main() -> int:
         test_libdvdread_ripper(tmpdir)
         test_empty_drive_detection(tmpdir)
         test_cancel_during_c_call_and_sigkill_escalation()
+        test_damaged_ranges_logging_and_metadata(tmpdir)
     print("All damaged disc recovery tests passed!")
     return 0
 

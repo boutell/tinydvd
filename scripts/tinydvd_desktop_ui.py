@@ -1811,7 +1811,7 @@ class TinyDVDDesktopUI:
         imp = self._read_import_snapshot()
         imp_lbl = "+ Import DVD"
         if imp["active"]:
-            imp_lbl = f"Importing {imp['progress_pct']}%..." if imp["progress_pct"] >= 0 else "Importing..."
+            imp_lbl = f"Importing {imp['progress_pct']:.1f}%..." if imp["progress_pct"] >= 0 else "Importing..."
         self._draw_button(
             self.r_open_import,
             imp_lbl,
@@ -2264,7 +2264,7 @@ class TinyDVDDesktopUI:
         s_text: str,
         is_err: bool,
         elapsed: int,
-        progress_pct: int,
+        progress_pct: float,
         display_err: str,
         err_lines: int,
         log_concat: str,

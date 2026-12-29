@@ -319,12 +319,12 @@ def _copy_vob_parts(
         state["last_emit"] = now
         total = max(1, state["total_bytes"])
         done = min(state["done_bytes"], total)
-        pct = min(99, int(100 * done / total))
+        pct = min(99.9, int(1000 * done / total) / 10.0)
         elapsed = max(0.001, now - state["t0"])
         speed_mb = (done / (1024.0 * 1024.0)) / elapsed
         speed_str = f", {speed_mb:.1f} MB/s" if elapsed >= 0.5 and speed_mb >= 0.1 else ""
         log(
-            f"[progress] {pct}% | Ripping {fname}: {pct}% "
+            f"[progress] {pct:.1f}% | Ripping {fname}: {pct:.1f}% "
             f"({_format_size(done)}/{_format_size(state['total_bytes'])}{speed_str})"
         )
 
@@ -418,7 +418,7 @@ def rip_disc(
         "rescued_ifos": [],
     }
 
-    log("[progress] 0% | Opening disc (libdvdread / CSS)...")
+    log("[progress] 0.0% | Opening disc (libdvdread / CSS)...")
     dvd = lib.DVDOpen(os.fsencode(src))
     if not dvd:
         raise RuntimeError(
@@ -506,7 +506,7 @@ def rip_disc(
                 "No playable video could be read from the disc. The disc may be scratched or unreadable."
             )
 
-        log(f"[progress] 99% | Rip complete ({_format_size(state['done_bytes'])})")
+        log(f"[progress] 99.9% | Rip complete ({_format_size(state['done_bytes'])})")
         log(f"[rip-report] {json.dumps(report, separators=(',', ':'))}")
         return report
     finally:

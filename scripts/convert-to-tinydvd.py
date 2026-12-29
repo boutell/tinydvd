@@ -33,6 +33,7 @@ import tinydvd_metadata  # noqa: E402
 import tinydvd_mp4  # noqa: E402
 
 SECTOR_SIZE = 2048
+ZERO_SECTOR = b"\x00" * SECTOR_SIZE
 MVOB_MAGIC = 0x4D564F42  # "MVOB" in little-endian uint32
 MVOB_VERSION = 1
 
@@ -178,7 +179,7 @@ def create_dummy_video_sector(ref_bytes):
     return bytes(buf)
 
 
-def scan_vts_vobus(vob_paths, fps, return_segments=False):
+def scan_vts_vobus(vob_paths, fps, return_segments=False, damaged_out=None):
     """
     Scan all NV_PCK headers across VOB files to record VOBU start times, frame indices,
     and contiguous VOB_ID segments.
@@ -186,6 +187,10 @@ def scan_vts_vobus(vob_paths, fps, return_segments=False):
     """
     vobus = []
     segments = []
+    raw_damaged = []
+    zero_sectors = 0
+    zero_start_sec = 0.0
+    zero_files = []
     base_time_sec = 0.0
     segment_start_ptm = None
     last_s_ptm = None
@@ -255,6 +260,16 @@ def scan_vts_vobus(vob_paths, fps, return_segments=False):
                     last_vob_id = vob_id
                     last_vobu_end_sec = time_sec + duration_sec
 
+                    if zero_sectors > 0:
+                        raw_damaged.append({
+                            "start_sec": zero_start_sec,
+                            "end_sec": time_sec,
+                            "sectors": zero_sectors,
+                            "files": list(zero_files),
+                        })
+                        zero_sectors = 0
+                        zero_files = []
+
                     pts_nanos = max(0, int(round(time_sec * 1e9)))
                     duration_nanos = max(0, int(round(duration_sec * 1e9)))
                     frame_idx = max(0, int(round(time_sec * fps)))
@@ -271,6 +286,14 @@ def scan_vts_vobus(vob_paths, fps, return_segments=False):
                         "duration_nanos": duration_nanos,
                     })
                 else:
+                    if sector[3] == 0 and sector == ZERO_SECTOR:
+                        if zero_sectors == 0:
+                            zero_start_sec = vobus[-1]["time_sec"] if vobus else 0.0
+                            zero_files = []
+                        zero_sectors += 1
+                        fname = os.path.basename(vob_path)
+                        if fname not in zero_files:
+                            zero_files.append(fname)
                     if current_seg is not None:
                         chunks = current_seg["chunks"]
                         if chunks[-1][0] == vob_path:
@@ -287,6 +310,15 @@ def scan_vts_vobus(vob_paths, fps, return_segments=False):
 
     if current_seg is not None:
         segments.append(current_seg)
+    if zero_sectors > 0 and vobus:
+        raw_damaged.append({
+            "start_sec": zero_start_sec,
+            "end_sec": last_vobu_end_sec,
+            "sectors": zero_sectors,
+            "files": list(zero_files),
+        })
+    if damaged_out is not None and vobus:
+        damaged_out.extend(raw_damaged)
 
     # Deduplicate frame indices
     unique_frames = []
@@ -595,6 +627,91 @@ def _format_duration(seconds: float) -> str:
     return f"{h}:{m:02d}:{s:02d}" if h > 0 else f"{m}:{s:02d}"
 
 
+def _format_bytes(num_bytes: int) -> str:
+    val = float(max(0, num_bytes))
+    for unit in ("B", "KB", "MB", "GB"):
+        if val < 1024.0 or unit == "GB":
+            return f"{int(val)} B" if unit == "B" else f"{val:.1f} {unit}"
+        val /= 1024.0
+    return f"{num_bytes} B"
+
+
+def _coalesce_damaged_ranges(video_label: str, raw_runs: list[dict], merge_gap_sec: float = 5.0) -> list[dict]:
+    """Merge nearby zero-padded sector runs into readable timestamp ranges."""
+    merged: list[dict] = []
+    for run in sorted(raw_runs, key=lambda r: (float(r["start_sec"]), float(r["end_sec"]))):
+        sectors = int(run.get("sectors") or 0)
+        if sectors <= 0:
+            continue
+        start_s = max(0.0, float(run["start_sec"]))
+        end_s = max(start_s, float(run["end_sec"]))
+        files = [str(f) for f in (run.get("files") or []) if f]
+        if merged and start_s <= merged[-1]["end_sec"] + merge_gap_sec:
+            cur = merged[-1]
+            cur["end_sec"] = max(cur["end_sec"], end_s)
+            cur["sectors"] += sectors
+            for fn in files:
+                if fn not in cur["files"]:
+                    cur["files"].append(fn)
+        else:
+            merged.append({
+                "start_sec": start_s,
+                "end_sec": end_s,
+                "sectors": sectors,
+                "files": list(dict.fromkeys(files)),
+            })
+
+    out: list[dict] = []
+    for item in merged:
+        s_sec = item["start_sec"]
+        e_sec = item["end_sec"]
+        sectors = item["sectors"]
+        out.append({
+            "video": video_label,
+            "start": _format_duration(s_sec),
+            "end": _format_duration(e_sec),
+            "start_sec": round(s_sec, 1),
+            "end_sec": round(e_sec, 1),
+            "duration_sec": round(max(0.0, e_sec - s_sec), 1),
+            "sectors": sectors,
+            "bytes": sectors * SECTOR_SIZE,
+            "files": item["files"],
+        })
+    return out
+
+
+def format_damaged_range(entry: dict) -> str:
+    """Format a damaged_ranges entry as a human-readable warning string."""
+    start = entry["start"]
+    end = entry["end"]
+    when = start if start == end else f"{start}-{end}"
+    dur = float(entry.get("duration_sec") or 0.0)
+    details = []
+    if dur >= 60.0:
+        details.append(f"~{_format_duration(dur)}")
+    elif dur >= 10.0:
+        details.append(f"~{int(round(dur))}s")
+    elif dur > 0.0:
+        details.append(f"~{dur:.1f}s")
+    sectors = int(entry.get("sectors") or 0)
+    noun = "sector" if sectors == 1 else "sectors"
+    size_str = f"{sectors} {noun} / {_format_bytes(int(entry.get('bytes') or sectors * SECTOR_SIZE))}"
+    files = entry.get("files") or []
+    if files:
+        size_str += f" in {', '.join(files)}"
+    details.append(size_str)
+    return f"Damaged media in {entry['video']} at {when} ({', '.join(details)})"
+
+
+def _record_damaged_ranges(video_label: str, raw_runs: list[dict], damaged_ranges_out: list[dict] | None) -> list[dict]:
+    entries = _coalesce_damaged_ranges(video_label, raw_runs)
+    for entry in entries:
+        print(f"[warning] {format_damaged_range(entry)}")
+        if damaged_ranges_out is not None:
+            damaged_ranges_out.append(entry)
+    return entries
+
+
 def _parse_ffmpeg_time_us(fields: dict) -> float | None:
     raw_us = fields.get("out_time_us", "")
     if raw_us and raw_us != "N/A":
@@ -654,20 +771,20 @@ class _ProgressTracker:
         self._last_emit = 0.0
         self._last_line = ""
 
-    def _overall_pct(self, group_bytes: int, local_frac: float) -> int:
+    def _overall_pct(self, group_bytes: int, local_frac: float) -> float:
         clamped = max(0.0, min(1.0, local_frac))
         if self.total_bytes > 0:
             frac = (self.done_bytes + max(0, group_bytes) * clamped) / self.total_bytes
         else:
             frac = clamped
-        return min(99, max(0, int(frac * 100)))
+        return min(99.9, max(0.0, int(frac * 1000) / 10.0))
 
-    def _emit(self, pct: int | None, desc: str, force: bool = False) -> None:
+    def _emit(self, pct: float | None, desc: str, force: bool = False) -> None:
         with self._lock:
             now = time.monotonic()
             if not force and (now - self._last_emit) < 0.5:
                 return
-            pct_str = f"{pct}%" if pct is not None else "-"
+            pct_str = f"{pct:.1f}%" if pct is not None else "-"
             wire = f"[progress] {pct_str} | {desc}"
             if not force and wire == self._last_line:
                 return
@@ -694,7 +811,7 @@ class _ProgressTracker:
         total_dur = max(0.0, float(total_dur))
         if total_dur > 0:
             local_frac = min(1.0, cur_sec / total_dur)
-            local_pct = min(99, int(local_frac * 100))
+            local_pct = min(99.9, int(local_frac * 1000) / 10.0)
             overall_pct = self._overall_pct(group_bytes, local_frac)
             cur_disp = min(cur_sec, total_dur)
             detail = f"{_format_duration(cur_disp)}/{_format_duration(total_dur)}"
@@ -702,9 +819,9 @@ class _ProgressTracker:
                 detail += f", {speed}"
             dominant = (self.video_count == 1) or (self.total_bytes > 0 and group_bytes >= 0.90 * self.total_bytes)
             if dominant:
-                desc = f"Encoding {label}: {overall_pct}% ({detail})"
+                desc = f"Encoding {label}: {overall_pct:.1f}% ({detail})"
             else:
-                desc = f"Encoding {overall_pct}% - {label} {local_pct}% ({detail})"
+                desc = f"Encoding {overall_pct:.1f}% - {label} {local_pct:.1f}% ({detail})"
             self._emit(overall_pct, desc, force=force)
         else:
             detail = _format_duration(cur_sec) + (f", {speed}" if speed else "")
@@ -1292,7 +1409,8 @@ def _vob_input_spec(vob_paths):
     return "concat:" + "|".join(os.path.abspath(p) for p in vob_paths)
 
 
-def process_vmgm(input_dir, output_dir, fps=None, crf=18, preset="slow", sar=None, keep_audio=False, progress=None):
+def process_vmgm(input_dir, output_dir, fps=None, crf=18, preset="slow", sar=None, keep_audio=False, progress=None,
+                 damaged_ranges=None):
     """Process VIDEO_TS.VOB (VMGM domain) if present."""
     vmgm_vobs = find_dvd_files(input_dir, "VIDEO_TS.VOB")
     if not vmgm_vobs:
@@ -1300,13 +1418,16 @@ def process_vmgm(input_dir, output_dir, fps=None, crf=18, preset="slow", sar=Non
 
     print("\n=== Processing VMGM Menu (VIDEO_TS.VOB) ===")
     fps, rate = video_rate(input_dir, "VIDEO_TS.IFO", 0x100, fps)
-    vobus, _, segments = scan_vts_vobus(vmgm_vobs, fps, return_segments=True)
+    raw_dmg = []
+    vobus, _, segments = scan_vts_vobus(vmgm_vobs, fps, return_segments=True, damaged_out=raw_dmg)
     if vobus:
         if _probe_video_stream(_vob_input_spec(vmgm_vobs), fmt="mpeg") is None:
             print("[warning] VMGM menu has no decodable video (damaged or empty VOBs); skipping menu")
             if progress is not None:
                 progress.finish_unit(_vob_bytes(vmgm_vobs))
             return
+        if raw_dmg:
+            _record_damaged_ranges("VIDEO_TS", raw_dmg, damaged_ranges)
         output_mkv = work_path(output_dir, "VIDEO_TS_VIDEO.mp4")
         audio_ids = audio_track_ids(dvd_audio_stream_ids(input_dir, "VIDEO_TS.IFO", 0x102),
                                     present_audio_ids(vmgm_vobs[0]))
@@ -1336,7 +1457,8 @@ def process_vmgm(input_dir, output_dir, fps=None, crf=18, preset="slow", sar=Non
             progress.finish_unit(_vob_bytes(vmgm_vobs))
 
 
-def process_vts(input_dir, output_dir, vts_id, fps=None, crf=18, preset="slow", tune="film", sar=None, keep_audio=False, progress=None):
+def process_vts(input_dir, output_dir, vts_id, fps=None, crf=18, preset="slow", tune="film", sar=None, keep_audio=False, progress=None,
+                damaged_ranges=None):
     print(f"\n=== Processing Video Title Set VTS_{vts_id:02d} ===")
 
     vob_files = find_dvd_files(input_dir, f"VTS_{vts_id:02d}_[1-9]*.VOB")
@@ -1350,13 +1472,16 @@ def process_vts(input_dir, output_dir, vts_id, fps=None, crf=18, preset="slow", 
     if menu_vobs:
         print(f"[transcode] Processing menu VOB: {menu_vobs[0]}")
         menu_fps, menu_rate = video_rate(input_dir, f"VTS_{vts_id:02d}_0.IFO", 0x100, fps)
-        menu_vobus, _, menu_segments = scan_vts_vobus(menu_vobs, menu_fps, return_segments=True)
+        menu_raw_dmg = []
+        menu_vobus, _, menu_segments = scan_vts_vobus(menu_vobs, menu_fps, return_segments=True, damaged_out=menu_raw_dmg)
         if menu_vobus:
             if _probe_video_stream(_vob_input_spec(menu_vobs), fmt="mpeg") is None:
                 print(f"[warning] VTS_{vts_id:02d} menu has no decodable video (damaged or empty VOBs); skipping menu")
                 if progress is not None:
                     progress.finish_unit(_vob_bytes(menu_vobs))
             else:
+                if menu_raw_dmg:
+                    _record_damaged_ranges(f"VTS_{vts_id:02d}_0", menu_raw_dmg, damaged_ranges)
                 menu_mkv = work_path(output_dir, f"VTS_{vts_id:02d}_0_VIDEO.mp4")
                 menu_audio = audio_track_ids(dvd_audio_stream_ids(input_dir, f"VTS_{vts_id:02d}_0.IFO", 0x102),
                                              present_audio_ids(menu_vobs[0]))
@@ -1390,12 +1515,15 @@ def process_vts(input_dir, output_dir, vts_id, fps=None, crf=18, preset="slow", 
 
     # Scan VOBU keyframes and segments
     title_fps, title_rate = video_rate(input_dir, f"VTS_{vts_id:02d}_0.IFO", 0x200, fps)
-    vobus, keyframes, segments = scan_vts_vobus(vob_files, title_fps, return_segments=True)
+    title_raw_dmg = []
+    vobus, keyframes, segments = scan_vts_vobus(vob_files, title_fps, return_segments=True, damaged_out=title_raw_dmg)
     if _probe_video_stream(_vob_input_spec(vob_files), fmt="mpeg") is None:
         print(f"[warning] VTS_{vts_id:02d} has no decodable video (damaged or empty VOBs); skipping title set")
         if progress is not None:
             progress.finish_unit(_vob_bytes(vob_files))
         return
+    if title_raw_dmg:
+        _record_damaged_ranges(f"VTS_{vts_id:02d}", title_raw_dmg, damaged_ranges)
     if not keyframes:
         keyframes = [0]
 
@@ -1620,22 +1748,24 @@ def run_conversion_to_dir(raw_input, target_dir, args):
             video_count=len(non_empty),
         )
 
+        damaged_ranges = []
         if args.vts is not None:
             if args.vts == 0:
                 process_vmgm(input_path, target_dir, args.fps, args.crf, args.preset, args.sar,
-                             keep_audio=args.keep_mvob_audio, progress=tracker)
+                             keep_audio=args.keep_mvob_audio, progress=tracker, damaged_ranges=damaged_ranges)
             else:
                 process_vts(input_path, target_dir, args.vts, args.fps, args.crf, args.preset, args.tune,
-                            args.sar, keep_audio=args.keep_mvob_audio, progress=tracker)
+                            args.sar, keep_audio=args.keep_mvob_audio, progress=tracker, damaged_ranges=damaged_ranges)
         else:
             process_vmgm(input_path, target_dir, args.fps, args.crf, args.preset, args.sar,
-                         keep_audio=args.keep_mvob_audio, progress=tracker)
+                         keep_audio=args.keep_mvob_audio, progress=tracker, damaged_ranges=damaged_ranges)
             for vid in vts_ids:
                 process_vts(input_path, target_dir, vid, args.fps, args.crf, args.preset, args.tune,
-                            args.sar, keep_audio=args.keep_mvob_audio, progress=tracker)
+                            args.sar, keep_audio=args.keep_mvob_audio, progress=tracker, damaged_ranges=damaged_ranges)
 
         if non_empty and not any(tinydvd_mp4.VIDEO_MEMBER_RE.match(f) for f in os.listdir(target_dir)):
             raise RuntimeError("No decodable video could be recovered from the disc.")
+        return damaged_ranges
 
 
 def output_candidates(desired_path, year):
@@ -1824,7 +1954,7 @@ def main():
     print(f"Input:  {raw_input}")
     print(f"Output: {output_path}")
 
-    def lookup_meta(source_dir):
+    def lookup_meta(source_dir, damaged_ranges=None):
         """Metadata for the archive: looked up online, or the source's own."""
         existing = tinydvd_archive.read_metadata(source_dir)
         meta = existing
@@ -1841,6 +1971,9 @@ def main():
         if args.rip_warning:
             meta = dict(meta) if meta else {}
             meta["rip_warnings"] = list(args.rip_warning)
+        if damaged_ranges:
+            meta = dict(meta) if meta else {}
+            meta["damaged_ranges"] = list(damaged_ranges)
         return meta
 
     replace = confirm_replace(output_path, is_single_file, args.replace)
@@ -1852,14 +1985,14 @@ def main():
             output_path = build_archive(raw_input, output_path, lookup_meta(raw_input), replace)
         else:
             with tempfile.TemporaryDirectory(prefix=".tdvd_stage_", dir=parent_dir) as stage_dir:
-                run_conversion_to_dir(raw_input, stage_dir, args)
+                damaged_ranges = run_conversion_to_dir(raw_input, stage_dir, args)
                 if args.delete_rip_before_packaging:
                     _delete_temporary_rip(raw_input)
-                output_path = build_archive(stage_dir, output_path, lookup_meta(stage_dir), replace)
+                output_path = build_archive(stage_dir, output_path, lookup_meta(stage_dir, damaged_ranges), replace)
     else:
-        run_conversion_to_dir(raw_input, output_path, args)
-        meta = lookup_meta(output_path)
-        if meta and (not args.skip_enrichment or args.rip_warning):
+        damaged_ranges = run_conversion_to_dir(raw_input, output_path, args)
+        meta = lookup_meta(output_path, damaged_ranges)
+        if meta and (not args.skip_enrichment or args.rip_warning or damaged_ranges):
             tinydvd_metadata.write_metadata(output_path, meta)
 
     print(f"[output] Final archive: {output_path}")

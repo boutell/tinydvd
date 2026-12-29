@@ -384,7 +384,11 @@ def test_progress_reporting():
     s1 = io.StringIO()
     t1 = transcoder._ProgressTracker(total_bytes=1000, video_count=1, stream=s1, is_tty=False)
     t1.report("VTS_01", 1000, 60.0, 120.0, speed="6.3x", force=True)
-    assert s1.getvalue().strip() == "[progress] 50% | Encoding VTS_01: 50% (1:00/2:00, 6.3x)", s1.getvalue()
+    assert s1.getvalue().strip() == "[progress] 50.0% | Encoding VTS_01: 50.0% (1:00/2:00, 6.3x)", s1.getvalue()
+    s1_frac = io.StringIO()
+    t1_frac = transcoder._ProgressTracker(total_bytes=1000, video_count=1, stream=s1_frac, is_tty=False)
+    t1_frac.report("VTS_01", 1000, 41.5, 120.0, speed="6.3x", force=True)
+    assert s1_frac.getvalue().strip() == "[progress] 34.5% | Encoding VTS_01: 34.5% (0:42/2:00, 6.3x)", s1_frac.getvalue()
 
     s2 = io.StringIO()
     t2 = transcoder._ProgressTracker(total_bytes=2000, video_count=2, stream=s2, is_tty=False)
@@ -392,8 +396,8 @@ def test_progress_reporting():
     t2.finish_unit(1000)
     t2.report("VTS_02", 1000, 100.0, 100.0, force=True)
     lines = s2.getvalue().splitlines()
-    assert lines[0].startswith("[progress] 25% | Encoding 25% - VTS_01 50%"), lines
-    assert lines[1].startswith("[progress] 99% | "), lines
+    assert lines[0].startswith("[progress] 25.0% | Encoding 25.0% - VTS_01 50.0%"), lines
+    assert lines[1].startswith("[progress] 99.9% | "), lines
 
     with tempfile.TemporaryDirectory() as d:
         mpg1 = os.path.join(d, "part1.mpg")

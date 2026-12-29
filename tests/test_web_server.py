@@ -964,10 +964,13 @@ def test_desktop_ui_helpers(core: TinyDVDCore, tdvd_path: str) -> None:
 
             # Convert progress parsing, log filtering, and Desktop UI bar rendering
             assert parse_convert_progress("[progress] 42% | Encoding VTS_01: 42% (25:12/1:00:00, 6.2x)") == (
-                42, "Encoding VTS_01: 42% (25:12/1:00:00, 6.2x)"
+                42.0, "Encoding VTS_01: 42% (25:12/1:00:00, 6.2x)"
             )
-            assert parse_convert_progress("[progress] 100% | Done") == (99, "Done")
-            assert parse_convert_progress("[progress] - | Encoding VTS_01 (0:05)") == (-1, "Encoding VTS_01 (0:05)")
+            assert parse_convert_progress("[progress] 34.6% | Ripping VTS_01_3.VOB: 34.6% (2.7 GB/7.8 GB, 3.5 MB/s)") == (
+                34.6, "Ripping VTS_01_3.VOB: 34.6% (2.7 GB/7.8 GB, 3.5 MB/s)"
+            )
+            assert parse_convert_progress("[progress] 100% | Done") == (99.9, "Done")
+            assert parse_convert_progress("[progress] - | Encoding VTS_01 (0:05)") == (-1.0, "Encoding VTS_01 (0:05)")
             assert parse_convert_progress("normal line") is None
 
             class _RenderSpyLib:
@@ -1006,23 +1009,23 @@ def test_desktop_ui_helpers(core: TinyDVDCore, tdvd_path: str) -> None:
                 ) is None
                 assert lib.imp_logs == [] and lib.imp_progress_pct == 0
 
-                assert lib._handle_convert_line("[progress] 42% | Encoding VTS_01: 42% (25:12/1:00:00, 6.2x)") is None
-                assert lib.imp_progress_pct == 42
-                assert lib.imp_stage_msg == "Encoding VTS_01: 42% (25:12/1:00:00, 6.2x)"
+                assert lib._handle_convert_line("[progress] 42.3% | Encoding VTS_01: 42.3% (25:12/1:00:00, 6.2x)") is None
+                assert lib.imp_progress_pct == 42.3
+                assert lib.imp_stage_msg == "Encoding VTS_01: 42.3% (25:12/1:00:00, 6.2x)"
                 assert lib.imp_logs == []
 
                 assert lib._handle_convert_line("=== Processing Video Title Set VTS_02 ===") is None
-                assert lib.imp_progress_pct == 42 and len(lib.imp_logs) == 1
+                assert lib.imp_progress_pct == 42.3 and len(lib.imp_logs) == 1
 
                 spy_render_core = type("_RenderSpyCore", (), {"lib": _RenderSpyLib()})()
                 rui = TinyDVDDesktopUI(spy_render_core, ctypes.c_void_p(1), lib)
                 rui.import_modal_open = True
                 rui.dirty = True
                 rui.render_if_needed(1280, 800, 1280, 800, False, "", True, threading.Event())
-                assert "Importing 42%..." in spy_render_core.lib.texts, spy_render_core.lib.texts
+                assert "Importing 42.3%..." in spy_render_core.lib.texts, spy_render_core.lib.texts
                 bars = [r for r in spy_render_core.lib.rounded_rects if abs(r[3] - 6.0) < 0.01 and r[2] > 100.0]
                 assert len(bars) == 2, f"Expected track and fill bars, got {bars}"
-                assert abs(bars[1][2] / bars[0][2] - 0.42) < 0.02, bars
+                assert abs(bars[1][2] / bars[0][2] - 0.423) < 0.01, bars
 
                 assert lib._handle_convert_line("[metadata] Looking up movie details...") is None
                 assert lib.imp_progress_pct == 99

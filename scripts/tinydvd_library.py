@@ -192,7 +192,7 @@ def sweep_stale_work(directory: str, now: float | None = None) -> int:
     return freed
 
 
-CONVERT_PROGRESS_RE = re.compile(r"^\[progress\]\s+(?:(\d+)%|-)\s*\|\s*(.+)$")
+CONVERT_PROGRESS_RE = re.compile(r"^\[progress\]\s+(?:(\d+(?:\.\d+)?)%|-)\s*\|\s*(.+)$")
 FFMPEG_STATS_RE = re.compile(r"^frame=\s*\d+\s+fps=")
 
 DVD_SECTOR_SIZE = 2048
@@ -290,15 +290,15 @@ class RipReport:
         return summary
 
 
-def parse_convert_progress(line: str) -> tuple[int, str] | None:
+def parse_convert_progress(line: str) -> tuple[float, str] | None:
     """
-    Parse a `[progress] NN% | ...` (or `- | ...`) status line from
-    convert-to-tinydvd.py, returning (clamped_pct_or_neg1, message) or None.
+    Parse a `[progress] NN.N% | ...` (or `NN%` / `- | ...`) status line from
+    the rip/convert/subtitle workers, returning (clamped_pct_or_neg1, message) or None.
     """
     m = CONVERT_PROGRESS_RE.match(line)
     if not m:
         return None
-    pct = min(99, int(m.group(1))) if m.group(1) is not None else -1
+    pct = round(min(99.9, max(0.0, float(m.group(1)))), 1) if m.group(1) is not None else -1.0
     return pct, m.group(2).strip()[:200]
 
 
@@ -993,7 +993,7 @@ class TinyDVDLibrary:
         self.imp_title: str = ""
         self.imp_skip_enrichment: bool = False
         self.imp_stage_msg: str = ""
-        self.imp_progress_pct: int = -1
+        self.imp_progress_pct: float = -1.0
         self.imp_error_msg: str = ""
         self.imp_warning_msg: str = ""
         self.imp_result_disc_id: str = ""
@@ -1015,7 +1015,7 @@ class TinyDVDLibrary:
         self.sub_model: str = tinydvd_subtitles.DEFAULT_MODEL
         self.sub_replace_id: str = ""
         self.sub_stage_msg: str = ""
-        self.sub_progress_pct: int = -1
+        self.sub_progress_pct: float = -1.0
         self.sub_error_msg: str = ""
         self.sub_logs: list[str] = []
         self._detected_source: tuple[str, str] = ("", "")
