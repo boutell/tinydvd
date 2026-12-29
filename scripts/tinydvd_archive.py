@@ -9,14 +9,30 @@ archive is changed without risking the original.
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import shutil
+import stat
 import struct
+import sys
 import tempfile
 import time
 import zipfile
 from typing import BinaryIO, NamedTuple
+
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
+
+# Linux CD-ROM ioctl constants (<linux/cdrom.h>)
+CDROM_DRIVE_STATUS = 0x5326
+CDSL_CURRENT = 0x7FFFFFFF
+CDS_NO_DISC = 1
+CDS_TRAY_OPEN = 2
+CDS_DRIVE_NOT_READY = 3
+CDS_DISC_OK = 4
 
 TDVD_EXTENSIONS = (".tdvd", ".tinydvd")
 THUMBNAIL_NAME = "thumbnail.png"
@@ -34,14 +50,79 @@ class VolumeInfo(NamedTuple):
     mastered: str   # when the disc was mastered, "YYYY-MM-DD"; "" if unset or implausible
 
 
+def optical_drive_problem(
+    path: str,
+    *,
+    platform: str | None = None,
+    ioctl_fn=None,
+    open_fn=None,
+    close_fn=None,
+    stat_fn=None,
+) -> str:
+    """
+    Check a Linux optical drive without blocking. Returns a user-facing
+    message if no disc is usable yet, or "" if it is ready or not a Linux drive.
+    """
+    if not (platform or sys.platform).startswith("linux"):
+        return ""
+    if fcntl is None and ioctl_fn is None:
+        return ""
+    try:
+        st = (stat_fn or os.stat)(path)
+    except OSError:
+        return ""
+    if not stat.S_ISBLK(st.st_mode) and not stat.S_ISCHR(st.st_mode):
+        return ""
+    try:
+        fd = (open_fn or os.open)(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+    except OSError as e:
+        if e.errno == getattr(errno, "ENOMEDIUM", 123):
+            return f"No disc in drive {path}."
+        return ""
+    closer = close_fn if close_fn is not None else (os.close if open_fn is None else None)
+    try:
+        try:
+            status = (ioctl_fn or fcntl.ioctl)(fd, CDROM_DRIVE_STATUS, CDSL_CURRENT)
+        except OSError:
+            return ""
+    finally:
+        if closer is not None:
+            try:
+                closer(fd)
+            except OSError:
+                pass
+    if status == CDS_NO_DISC:
+        return f"No disc in drive {path}."
+    if status == CDS_TRAY_OPEN:
+        return f"Drive tray is open on {path}."
+    if status == CDS_DRIVE_NOT_READY:
+        return f"Drive {path} is not ready yet. Wait a moment for the disc to spin up and try again."
+    return ""
+
+
+def _open_readonly_nonblock(path: str) -> BinaryIO:
+    """Open path read-only with O_NONBLOCK so empty optical drives fail instead of hanging."""
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+    try:
+        return os.fdopen(fd, "rb")
+    except BaseException:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        raise
+
+
 def read_volume_info(path: str) -> VolumeInfo:
     """
     The volume label and mastering date of a disc in a drive (e.g. /dev/sr0)
     or a disc image (.iso), from its ISO 9660 primary volume descriptor, which
     DVD-Videos carry alongside UDF. Never encrypted.
     """
+    if optical_drive_problem(path):
+        return VolumeInfo("", "")
     try:
-        with open(path, "rb") as f:
+        with _open_readonly_nonblock(path) as f:
             f.seek(16 * 2048)
             pvd = f.read(2048)
     except OSError:
@@ -85,9 +166,11 @@ def read_disc_ifos(path: str, max_bytes: int = 16 << 20) -> dict[str, bytes]:
     from its ISO 9660 file system, so the disc needn't be mounted. IFOs are
     never encrypted. {} if they can't be found.
     """
+    if optical_drive_problem(path):
+        return {}
     out: dict[str, bytes] = {}
     try:
-        with open(path, "rb") as f:
+        with _open_readonly_nonblock(path) as f:
             f.seek(16 * 2048)
             pvd = f.read(2048)
             if len(pvd) < 190 or pvd[0] != 1 or pvd[1:6] != b"CD001":

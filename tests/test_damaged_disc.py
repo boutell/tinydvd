@@ -7,14 +7,19 @@ and converter resilience on zero-padded/corrupted synthetic media.
 from __future__ import annotations
 
 import ctypes
+import errno
 import importlib
 import json
 import os
 import shutil
+import signal
+import stat
 import struct
 import subprocess
 import sys
 import tempfile
+import time
+import types
 import zipfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -24,6 +29,7 @@ sys.path.insert(0, HERE)
 sys.path.insert(0, SCRIPTS)
 
 import av_sync  # noqa: E402
+import tinydvd_archive  # noqa: E402
 import tinydvd_library  # noqa: E402
 import tinydvd_rip  # noqa: E402
 
@@ -430,6 +436,141 @@ def test_libdvdread_ripper(tmpdir: str) -> None:
         print("  - fake libdvdread: OK (skipping real libdvdread CLI test; libdvdread not installed)")
 
 
+def test_empty_drive_detection(tmpdir: str) -> None:
+    print("[6/7] Empty Linux optical drive detection...")
+    reg_file = os.path.join(tmpdir, "sample.iso")
+    with open(reg_file, "wb") as f:
+        f.write(b"x")
+    assert tinydvd_archive.optical_drive_problem(reg_file, platform="linux") == ""
+    assert tinydvd_archive.optical_drive_problem(tmpdir, platform="linux") == ""
+
+    blk_stat = lambda _p: types.SimpleNamespace(st_mode=stat.S_IFBLK | 0o660)
+    fake_open = lambda _p, _flags: 42
+    closed: list[int] = []
+    fake_close = closed.append
+
+    def check_status(code: int, expect_substr: str) -> None:
+        msg = tinydvd_archive.optical_drive_problem(
+            "/dev/sr0",
+            platform="linux",
+            stat_fn=blk_stat,
+            open_fn=fake_open,
+            close_fn=fake_close,
+            ioctl_fn=lambda _fd, _req, _arg: code,
+        )
+        if expect_substr:
+            assert expect_substr in msg, f"status {code}: got {msg!r}"
+        else:
+            assert msg == "", f"status {code}: expected empty, got {msg!r}"
+
+    check_status(tinydvd_archive.CDS_NO_DISC, "No disc in drive /dev/sr0")
+    check_status(tinydvd_archive.CDS_TRAY_OPEN, "Drive tray is open on /dev/sr0")
+    check_status(tinydvd_archive.CDS_DRIVE_NOT_READY, "not ready")
+    check_status(tinydvd_archive.CDS_DISC_OK, "")
+    check_status(0, "")
+    assert len(closed) == 5
+
+    def raise_enotty(_fd, _req, _arg):
+        raise OSError(errno.ENOTTY, "Inappropriate ioctl for device")
+
+    assert tinydvd_archive.optical_drive_problem(
+        "/dev/sr0",
+        platform="linux",
+        stat_fn=blk_stat,
+        open_fn=fake_open,
+        close_fn=fake_close,
+        ioctl_fn=raise_enotty,
+    ) == ""
+
+    def raise_enomedium(_p, _flags):
+        raise OSError(getattr(errno, "ENOMEDIUM", 123), "No medium found")
+
+    assert "No disc in drive /dev/sr0" in tinydvd_archive.optical_drive_problem(
+        "/dev/sr0",
+        platform="linux",
+        stat_fn=blk_stat,
+        open_fn=raise_enomedium,
+    )
+
+    lib_dir = os.path.join(tmpdir, "empty_drive_lib")
+    os.makedirs(lib_dir, exist_ok=True)
+    lib = tinydvd_library.TinyDVDLibrary(lib_dir)
+    orig_problem = tinydvd_archive.optical_drive_problem
+    orig_exists = os.path.exists
+    orig_is_dev = tinydvd_library.is_device_path
+    orig_opt_for = tinydvd_library.optical_device_for
+    try:
+        tinydvd_archive.optical_drive_problem = lambda p: "No disc in drive /dev/sr0." if p == "/dev/sr0" else ""
+        os.path.exists = lambda p: True if p == "/dev/sr0" else orig_exists(p)
+        tinydvd_library.is_device_path = lambda p: True if p == "/dev/sr0" else orig_is_dev(p)
+        tinydvd_library.optical_device_for = lambda p: "" if p == "/dev/sr0" else orig_opt_for(p)
+        ok, err = lib.start_import("/dev/sr0")
+        assert not ok and "No disc in drive /dev/sr0" in err, (ok, err)
+    finally:
+        tinydvd_archive.optical_drive_problem = orig_problem
+        os.path.exists = orig_exists
+        tinydvd_library.is_device_path = orig_is_dev
+        tinydvd_library.optical_device_for = orig_opt_for
+        lib.destroy()
+    print("  - empty drive ioctl & fast-fail start_import: OK")
+
+
+def test_cancel_during_c_call_and_sigkill_escalation() -> None:
+    print("[7/7] Cancel during blocking ctypes call & SIGKILL escalation...")
+    # 1. Verify tinydvd_rip leaves SIGTERM at SIG_DFL and exits immediately during a C call
+    code_c_block = (
+        f"import ctypes, signal, sys; "
+        f"sys.path.insert(0, {SCRIPTS!r}); "
+        f"import tinydvd_rip; "
+        f"assert signal.getsignal(signal.SIGTERM) == signal.SIG_DFL; "
+        f"libc = ctypes.CDLL('libc.dylib' if sys.platform == 'darwin' else None); "
+        f"print('READY', flush=True); "
+        f"libc.sleep(30)"
+    )
+    proc = subprocess.Popen(
+        [sys.executable, "-u", "-c", code_c_block],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    )
+    try:
+        assert proc.stdout is not None and proc.stdout.readline().strip() == "READY"
+        t0 = time.monotonic()
+        os.killpg(proc.pid, signal.SIGTERM)
+        rc = proc.wait(timeout=2.0)
+        elapsed = time.monotonic() - t0
+        assert rc == -signal.SIGTERM, f"expected -SIGTERM, got {rc}"
+        assert elapsed < 2.0, f"cancel took too long: {elapsed:.2f}s"
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+
+    # 2. Verify _terminate_process_group escalates to SIGKILL when SIGTERM is ignored
+    code_ignore = "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); print('READY', flush=True); time.sleep(30)"
+    proc2 = subprocess.Popen(
+        [sys.executable, "-u", "-c", code_ignore],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    )
+    try:
+        assert proc2.stdout is not None and proc2.stdout.readline().strip() == "READY"
+        t0 = time.monotonic()
+        tinydvd_library._terminate_process_group(proc2, grace_sec=0.3)
+        rc2 = proc2.wait(timeout=2.5)
+        elapsed2 = time.monotonic() - t0
+        assert rc2 == -signal.SIGKILL, f"expected -SIGKILL, got {rc2}"
+        assert elapsed2 < 2.5, f"escalation took too long: {elapsed2:.2f}s"
+    finally:
+        if proc2.poll() is None:
+            proc2.kill()
+            proc2.wait()
+    print("  - SIGTERM interrupts ctypes call & SIGKILL escalation works: OK")
+
+
 def main() -> int:
     print("=== Damaged disc recovery tests ===")
     if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
@@ -441,6 +582,8 @@ def main() -> int:
         test_ifo_bup_fallback(tmpdir)
         test_all_zero_vts_skipped_and_rip_warnings(tmpdir)
         test_libdvdread_ripper(tmpdir)
+        test_empty_drive_detection(tmpdir)
+        test_cancel_during_c_call_and_sigkill_escalation()
     print("All damaged disc recovery tests passed!")
     return 0
 

@@ -24,10 +24,14 @@ import ctypes
 import ctypes.util
 import json
 import os
-import signal
 import struct
 import sys
 import time
+
+try:
+    import tinydvd_archive
+except ImportError:
+    tinydvd_archive = None
 
 SECTOR_SIZE = 2048
 CHUNK_BLOCKS = 512  # 1 MiB, matches dvdbackup -r m
@@ -381,18 +385,27 @@ def _has_nonempty_vob(video_ts_dir: str) -> bool:
     return False
 
 
+def _default_log(msg: str) -> None:
+    print(msg, flush=True)
+
+
 def rip_disc(
     src: str,
     out_dir: str,
     *,
     lib=None,
-    log=print,
+    log=_default_log,
     chunk_blocks: int = CHUNK_BLOCKS,
 ) -> dict:
     """
     Mirror a DVD (device, ISO, or folder) into <out_dir>/VIDEO_TS using
     libdvdread with automatic .IFO -> .BUP fallback and per-VTS error survival.
     """
+    if tinydvd_archive is not None:
+        drive_err = tinydvd_archive.optical_drive_problem(src)
+        if drive_err:
+            raise RuntimeError(drive_err)
+
     video_ts_dir = os.path.join(out_dir, "VIDEO_TS")
     os.makedirs(video_ts_dir, exist_ok=True)
     if lib is None:
@@ -405,6 +418,7 @@ def rip_disc(
         "rescued_ifos": [],
     }
 
+    log("[progress] 0% | Opening disc (libdvdread / CSS)...")
     dvd = lib.DVDOpen(os.fsencode(src))
     if not dvd:
         raise RuntimeError(
@@ -499,12 +513,9 @@ def rip_disc(
         lib.DVDClose(dvd)
 
 
-def _exit_on_sigterm(signum, _frame):
-    raise SystemExit(128 + signum)
-
-
 def main() -> int:
-    signal.signal(signal.SIGTERM, _exit_on_sigterm)
+    # Leave SIGTERM at SIG_DFL: a Python handler would be deferred during
+    # blocking ctypes calls into libdvdread/libdvdcss, delaying cancel.
     parser = argparse.ArgumentParser(
         prog="tinydvd_rip",
         description="Mirror a DVD into <output>/VIDEO_TS using libdvdread with .BUP fallback.",

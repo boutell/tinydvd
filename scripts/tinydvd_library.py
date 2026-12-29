@@ -315,8 +315,38 @@ def _tree_size(path: str) -> int:
     return total
 
 
+def _terminate_process_group(proc: subprocess.Popen, grace_sec: float = 1.5) -> None:
+    """Send SIGTERM to proc's process group, escalating to SIGKILL after grace_sec."""
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+    except OSError:
+        try:
+            proc.terminate()
+        except OSError:
+            return
+
+    def _escalate() -> None:
+        try:
+            proc.wait(timeout=grace_sec)
+        except subprocess.TimeoutExpired:
+            if proc.poll() is None:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except OSError:
+                    try:
+                        proc.kill()
+                    except OSError:
+                        pass
+        except OSError:
+            pass
+
+    threading.Thread(target=_escalate, name="tdvd-kill-escalate", daemon=True).start()
+
+
 def _disc_size(device: str) -> int:
     """Size of the disc in a drive, or DVD9_BYTES if it can't be read"""
+    if tinydvd_archive.optical_drive_problem(device):
+        return DVD9_BYTES
     try:
         fd = os.open(device, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
         try:
@@ -1529,6 +1559,9 @@ class TinyDVDLibrary:
             if proc.stdout:
                 for line in proc.stdout:
                     on_line(line.rstrip("\r\n"))
+                    with self.sub_lock:
+                        if self.sub_cancel_requested and proc.poll() is not None:
+                            break
             rc = proc.wait()
         finally:
             with self.sub_lock:
@@ -1589,15 +1622,11 @@ class TinyDVDLibrary:
         proc = None
         with self.sub_lock:
             self.sub_cancel_requested = True
+            if self.sub_active:
+                self.sub_stage_msg = "Cancelling subtitles..."
             proc = self.sub_proc
         if proc and proc.poll() is None:
-            try:
-                os.killpg(proc.pid, signal.SIGTERM)
-            except OSError:
-                try:
-                    proc.terminate()
-                except OSError:
-                    pass
+            _terminate_process_group(proc)
         self._notify_subtitle_change()
 
     def start_import(self, source: str, title: str = "", skip_enrichment: bool = False,
@@ -1629,6 +1658,10 @@ class TinyDVDLibrary:
         # A disc mounted from a drive is ripped from the drive (see
         # optical_device_for); its folder name still makes the title
         rip_src = optical_device_for(src) or src
+        if is_device_path(rip_src):
+            drive_err = tinydvd_archive.optical_drive_problem(rip_src)
+            if drive_err:
+                return False, drive_err
 
         with self.sub_lock:
             if self.sub_active:
@@ -1713,6 +1746,9 @@ class TinyDVDLibrary:
             if proc.stdout:
                 for line in proc.stdout:
                     on_line(line.rstrip("\r\n"))
+                    with self.import_lock:
+                        if self.imp_cancel_requested and proc.poll() is not None:
+                            break
             rc = proc.wait()
         finally:
             with self.import_lock:
@@ -1733,6 +1769,8 @@ class TinyDVDLibrary:
             pct, msg = prog
             changed = False
             with self.import_lock:
+                if self.imp_cancel_requested:
+                    return None
                 if msg and self.imp_stage_msg != msg:
                     self.imp_stage_msg = msg
                     changed = True
@@ -1750,16 +1788,19 @@ class TinyDVDLibrary:
             final_archive = s[len("[output] Final archive: "):].strip()
         elif s.startswith("[metadata]"):
             with self.import_lock:
-                self.imp_stage_msg = "Looking up movie details..."
-                if self.imp_progress_pct >= 0:
-                    self.imp_progress_pct = max(self.imp_progress_pct, 99)
+                if not self.imp_cancel_requested:
+                    self.imp_stage_msg = "Looking up movie details..."
+                    if self.imp_progress_pct >= 0:
+                        self.imp_progress_pct = max(self.imp_progress_pct, 99)
         elif s.startswith("[package]"):
             with self.import_lock:
-                self.imp_stage_msg = "Packaging .tdvd archive..."
-                self.imp_progress_pct = 99
+                if not self.imp_cancel_requested:
+                    self.imp_stage_msg = "Packaging .tdvd archive..."
+                    self.imp_progress_pct = 99
         elif s.startswith("=== "):
             with self.import_lock:
-                self.imp_stage_msg = s.strip("= ").strip()[:200]
+                if not self.imp_cancel_requested:
+                    self.imp_stage_msg = s.strip("= ").strip()[:200]
         self._notify_import_change()
         return final_archive
 
@@ -1809,6 +1850,8 @@ class TinyDVDLibrary:
                         pct, msg = prog
                         changed = False
                         with self.import_lock:
+                            if self.imp_cancel_requested:
+                                return
                             if msg and self.imp_stage_msg != msg:
                                 self.imp_stage_msg = msg
                                 changed = True
@@ -1930,15 +1973,11 @@ class TinyDVDLibrary:
         proc = None
         with self.import_lock:
             self.imp_cancel_requested = True
+            if self.imp_active:
+                self.imp_stage_msg = "Cancelling import..."
             proc = self.imp_proc
         if proc and proc.poll() is None:
-            try:
-                os.killpg(proc.pid, signal.SIGTERM)
-            except OSError:
-                try:
-                    proc.terminate()
-                except OSError:
-                    pass
+            _terminate_process_group(proc)
         self._notify_import_change()
 
     def destroy(self) -> None:
