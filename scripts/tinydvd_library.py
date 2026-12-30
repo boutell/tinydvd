@@ -1020,6 +1020,8 @@ class TinyDVDLibrary:
         self.sub_logs: list[str] = []
         self._detected_source: tuple[str, str] = ("", "")
         self._detected_at: float = 0.0
+        self._detect_lock = threading.Lock()
+        self._detect_in_flight: bool = False
 
         self.rescan()
 
@@ -1383,27 +1385,48 @@ class TinyDVDLibrary:
             if len(self.imp_logs) > IMPORT_MAX_LOGS:
                 self.imp_logs = self.imp_logs[-IMPORT_MAX_LOGS:]
 
-    def _default_source(self) -> tuple[str, str]:
-        """detect_default_source(), at most every few seconds: it walks /media."""
-        now = time.monotonic()
-        if now - self._detected_at > SOURCE_DETECT_TTL_SEC:
-            self._detected_source = detect_default_source()
-            self._detected_at = now
-        return self._detected_source
+    def _default_source(self, *, allow_probe: bool = True, first_wait_sec: float = 0.5) -> tuple[str, str]:
+        """detect_default_source() on a background thread so a stalled drive never hangs the server."""
+        with self._detect_lock:
+            cached = self._detected_source
+            detected_at = self._detected_at
+            in_flight = self._detect_in_flight
+            stale = (detected_at == 0.0) or ((time.monotonic() - detected_at) > SOURCE_DETECT_TTL_SEC)
+            if not allow_probe or in_flight or not stale:
+                return cached
+            self._detect_in_flight = True
+            is_first = (detected_at == 0.0)
+
+        def _probe() -> None:
+            try:
+                res = detect_default_source()
+                with self._detect_lock:
+                    self._detected_source = res
+                    self._detected_at = time.monotonic()
+            except Exception:
+                pass
+            finally:
+                with self._detect_lock:
+                    self._detect_in_flight = False
+
+        t = threading.Thread(target=_probe, name="tdvd-detect-source", daemon=True)
+        t.start()
+        if is_first and first_wait_sec > 0.0:
+            t.join(timeout=first_wait_sec)
+        with self._detect_lock:
+            return self._detected_source
 
     def get_import_status(self) -> dict:
-        def_src, def_title = self._default_source()
         with self.import_lock:
             elapsed = int(time.time() - self.imp_start_time) if self.imp_start_time > 0 else 0
-            return {
+            active = self.imp_active
+            snap = {
                 "platform": sys.platform,
                 "state_code": self.imp_state,
                 "state": IMPORT_STATE_NAMES.get(self.imp_state, "idle"),
-                "active": self.imp_active,
+                "active": active,
                 "elapsed_sec": elapsed,
                 "start_time": self.imp_start_time,
-                "default_source": def_src,
-                "default_title": def_title,
                 "source": self.imp_source,
                 "title": self.imp_title,
                 "stage_msg": self.imp_stage_msg,
@@ -1415,6 +1438,11 @@ class TinyDVDLibrary:
                 "result_title": self.imp_result_title,
                 "logs": list(self.imp_logs),
             }
+        # Never probe /dev/sr0 while a rip owns the drive, and never hold import_lock across it.
+        def_src, def_title = self._default_source(allow_probe=not active)
+        snap["default_source"] = def_src
+        snap["default_title"] = def_title
+        return snap
 
     def _import_out_dir(self) -> str:
         with self.catalog_lock:

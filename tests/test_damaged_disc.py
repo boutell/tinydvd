@@ -19,6 +19,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import types
 import zipfile
@@ -260,9 +261,17 @@ def test_all_zero_vts_skipped_and_rip_warnings(tmpdir: str) -> None:
 class _FakeLibDvdRead:
     """In-memory mock of libdvdread's C API for testing tinydvd_rip.rip_disc()."""
 
-    def __init__(self, files: dict[tuple[int, int], bytes], *, fail_blocks: dict[tuple[int, int, int], int] | None = None):
+    def __init__(
+        self,
+        files: dict[tuple[int, int], bytes],
+        *,
+        fail_blocks: dict[tuple[int, int, int], int] | None = None,
+        bad_blocks: dict[tuple[int, int], set[int]] | None = None,
+    ):
         self.files = files
         self.fail_blocks = fail_blocks or {}
+        self.bad_blocks = bad_blocks or {}
+        self.read_calls = 0
         self._handles: dict[int, tuple[int, int, int]] = {}
         self._next_h = 10
 
@@ -318,6 +327,7 @@ class _FakeLibDvdRead:
         return len(data)
 
     def DVDReadBlocks(self, h: int, block_off: int, count: int, buf) -> int:
+        self.read_calls += 1
         vts, domain, _ = self._handles[h]
         data = self.files[(vts, domain)]
         if (vts, domain, block_off) in self.fail_blocks:
@@ -326,6 +336,19 @@ class _FakeLibDvdRead:
                 chunk = data[block_off * SECTOR_SIZE:(block_off + good) * SECTOR_SIZE]
                 ctypes.memmove(buf, chunk, len(chunk))
             return good
+        bset = self.bad_blocks.get((vts, domain))
+        if bset:
+            good = 0
+            for i in range(count):
+                if (block_off + i) in bset:
+                    break
+                good += 1
+            if good == 0:
+                return 0
+            if good < count:
+                chunk = data[block_off * SECTOR_SIZE:(block_off + good) * SECTOR_SIZE]
+                ctypes.memmove(buf, chunk, len(chunk))
+                return good
         chunk = data[block_off * SECTOR_SIZE:(block_off + count) * SECTOR_SIZE]
         ctypes.memmove(buf, chunk, len(chunk))
         return len(chunk) // SECTOR_SIZE
@@ -673,6 +696,95 @@ def test_damaged_ranges_logging_and_metadata(tmpdir: str) -> None:
     print("  - damaged_ranges coalescing, warning log, and metadata.json: OK")
 
 
+def test_rip_backoff_ejection_and_nonblocking_status(tmpdir: str) -> None:
+    print("[9/9] Rip exponential backoff, mid-rip ejection, and non-blocking import status...")
+    vmg = _make_ifo(b"DVDVIDEO-VMG", num_vts=1)
+    vts1_ifo = _make_ifo(b"DVDVIDEO-VTS")
+    vts1_vob = b"".join(bytes([i & 0xFF]) * SECTOR_SIZE for i in range(40))
+
+    # 1. Exponential skip backoff: 32 bad blocks (0..31) + 8 good blocks (32..39), chunk_blocks=4
+    # Probes: 4(bad), 4(bad), 8(bad), 16(bad), 4(good), 4(good) = 6 read calls instead of 10.
+    fake_bo = _FakeLibDvdRead(
+        files={
+            (0, tinydvd_rip.DVD_READ_INFO_FILE): vmg,
+            (1, tinydvd_rip.DVD_READ_INFO_FILE): vts1_ifo,
+            (1, tinydvd_rip.DVD_READ_TITLE_VOBS): vts1_vob,
+        },
+        bad_blocks={(1, tinydvd_rip.DVD_READ_TITLE_VOBS): set(range(32))},
+    )
+    out_bo = os.path.join(tmpdir, "rip_backoff")
+    rep = tinydvd_rip.rip_disc("/dev/fake", out_bo, lib=fake_bo, log=lambda _s: None, chunk_blocks=4)
+    got_bo = open(os.path.join(out_bo, "VIDEO_TS", "VTS_01_1.VOB"), "rb").read()
+    assert got_bo[:32 * SECTOR_SIZE] == b"\x00" * (32 * SECTOR_SIZE)
+    assert got_bo[32 * SECTOR_SIZE:] == vts1_vob[32 * SECTOR_SIZE:]
+    assert rep["padded_blocks_by_file"] == {"VTS_01_1.VOB": 32}, rep
+    assert fake_bo.read_calls == 6, f"expected 6 read calls with backoff, got {fake_bo.read_calls}"
+
+    # 2. Mid-rip ejection stops after 2 consecutive zero reads instead of padding the whole file
+    fake_ej = _FakeLibDvdRead(
+        files={
+            (0, tinydvd_rip.DVD_READ_INFO_FILE): vmg,
+            (1, tinydvd_rip.DVD_READ_INFO_FILE): vts1_ifo,
+            (1, tinydvd_rip.DVD_READ_TITLE_VOBS): vts1_vob[:16 * SECTOR_SIZE],
+        },
+        bad_blocks={(1, tinydvd_rip.DVD_READ_TITLE_VOBS): set(range(16))},
+    )
+    orig_problem = tinydvd_archive.optical_drive_problem
+    ejected_checks = {"count": 0}
+
+    def fake_ejected_problem(_p: str) -> str:
+        ejected_checks["count"] += 1
+        return "" if ejected_checks["count"] == 1 else "Drive tray is open on /dev/sr0."
+
+    out_ej = os.path.join(tmpdir, "rip_ejected")
+    raised = False
+    try:
+        tinydvd_archive.optical_drive_problem = fake_ejected_problem
+        tinydvd_rip.rip_disc("/dev/sr0", out_ej, lib=fake_ej, log=lambda _s: None, chunk_blocks=4)
+    except RuntimeError as exc:
+        msg = str(exc).lower()
+        assert "ejected" in msg and "tray is open" in msg, exc
+        raised = True
+    finally:
+        tinydvd_archive.optical_drive_problem = orig_problem
+    assert raised, "expected RuntimeError when disc is ejected mid-rip"
+    assert fake_ej.read_calls == 2, f"expected 2 probes before ejection abort, got {fake_ej.read_calls}"
+
+    # 3. Non-blocking get_import_status(): never probes while active, never blocks/stampedes when blocked
+    lib_dir = os.path.join(tmpdir, "nonblock_lib")
+    os.makedirs(lib_dir, exist_ok=True)
+    lib = tinydvd_library.TinyDVDLibrary(lib_dir)
+    release = threading.Event()
+    calls = {"n": 0}
+    orig_detect = tinydvd_library.detect_default_source
+
+    def slow_detect() -> tuple[str, str]:
+        calls["n"] += 1
+        release.wait(timeout=5.0)
+        return ("/dev/sr0", "Test")
+
+    try:
+        tinydvd_library.detect_default_source = slow_detect
+        lib.imp_active = True
+        lib.get_import_status()
+        assert calls["n"] == 0, f"should not probe while active, got {calls['n']}"
+
+        lib.imp_active = False
+        t0 = time.monotonic()
+        lib.get_import_status()
+        dt1 = time.monotonic() - t0
+        t1 = time.monotonic()
+        lib.get_import_status()
+        dt2 = time.monotonic() - t1
+        assert dt1 < 1.0 and dt2 < 0.2, (dt1, dt2)
+        assert calls["n"] == 1, f"expected 1 background probe, got {calls['n']}"
+    finally:
+        release.set()
+        tinydvd_library.detect_default_source = orig_detect
+        lib.destroy()
+    print("  - exponential backoff, mid-rip ejection abort, non-blocking status: OK")
+
+
 def main() -> int:
     print("=== Damaged disc recovery tests ===")
     if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
@@ -687,6 +799,7 @@ def main() -> int:
         test_empty_drive_detection(tmpdir)
         test_cancel_during_c_call_and_sigkill_escalation()
         test_damaged_ranges_logging_and_metadata(tmpdir)
+        test_rip_backoff_ejection_and_nonblocking_status(tmpdir)
     print("All damaged disc recovery tests passed!")
     return 0
 

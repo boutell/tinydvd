@@ -2203,6 +2203,7 @@
     const btnOpenImport = document.getElementById('btn-open-import');
     const importSourceHint = document.getElementById('import-source-hint');
     let importPollTimer = null;
+    let importPollInFlight = false;
     let lastImportState = 'idle';
     let lastImportedDiscId = '';
     let lastImportedTitle = '';
@@ -2326,11 +2327,13 @@
     }
 
     function pollImportStatus() {
-      if (!importEnabled) return;
+      if (!importEnabled || importPollInFlight) return;
+      importPollInFlight = true;
       api('/api/import/status')
         .then(r => r.json())
         .then(renderImportStatus)
-        .catch(err => console.error('Import status error', err));
+        .catch(err => console.error('Import status error', err))
+        .finally(() => { importPollInFlight = false; });
     }
 
     function openImportModal() {
@@ -2448,6 +2451,7 @@
     const btnDoneSubs = document.getElementById('btn-done-subs');
     let activeSubDiscId = '';
     let subPollTimer = null;
+    let subPollInFlight = false;
     let lastSubState = 'idle';
     let lastSubJobId = 0;
     let lastSubActive = false;
@@ -2662,11 +2666,13 @@
     }
 
     function pollSubtitleStatus() {
-      if (!importEnabled) return;
+      if (!importEnabled || subPollInFlight) return;
+      subPollInFlight = true;
       api('/api/subtitles/status')
         .then(r => r.json())
         .then(renderSubtitleStatus)
-        .catch(err => console.error('Subtitle status error', err));
+        .catch(err => console.error('Subtitle status error', err))
+        .finally(() => { subPollInFlight = false; });
     }
 
     function openSubtitlesModal(item) {

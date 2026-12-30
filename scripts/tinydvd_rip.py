@@ -297,6 +297,7 @@ def _copy_vob_parts(
     state: dict,
     log,
     chunk_blocks: int,
+    src: str = "",
 ) -> int:
     """Copy a domain's VOB parts with zero-padding on read errors. Returns files written."""
     if not parts:
@@ -337,17 +338,37 @@ def _copy_vob_parts(
             warned_this_file = False
             emit_progress(fname, force=True)
             with open(out_path, "wb") as fout:
+                consecutive_zero_reads = 0
                 while rem > 0:
                     count = min(chunk_blocks, rem)
                     got = int(lib.DVDReadBlocks(f, block_offset, count, buf))
                     if got == count:
                         fout.write(buf_view[:count * SECTOR_SIZE])
+                        consecutive_zero_reads = 0
+                        step = count
                     else:
                         if got > 0:
                             fout.write(buf_view[:got * SECTOR_SIZE])
-                        pad = count - max(0, got)
+                            consecutive_zero_reads = 0
+                            step = count
+                            pad = count - got
+                        else:
+                            consecutive_zero_reads += 1
+                            if consecutive_zero_reads >= 2 and src and tinydvd_archive is not None:
+                                drive_err = tinydvd_archive.optical_drive_problem(src)
+                                if drive_err:
+                                    raise RuntimeError(
+                                        f"Disc was ejected or became unreadable while ripping ({drive_err})"
+                                    )
+                            mult = 1 if consecutive_zero_reads <= 2 else (1 << min(consecutive_zero_reads - 2, 3))
+                            step = min(rem, chunk_blocks * mult)
+                            pad = step
                         if pad > 0:
-                            fout.write(_zero_bytes(pad * SECTOR_SIZE))
+                            pad_rem = pad
+                            while pad_rem > 0:
+                                zcount = min(chunk_blocks, pad_rem)
+                                fout.write(_zero_bytes(zcount * SECTOR_SIZE))
+                                pad_rem -= zcount
                             padded_by_file[fname] = padded_by_file.get(fname, 0) + pad
                         errors_by_file[fname] = errors_by_file.get(fname, 0) + 1
                         if not warned_this_file:
@@ -356,9 +377,9 @@ def _copy_vob_parts(
                                 f"[warning] Read error on {fname} at block {block_offset}; "
                                 "padding unreadable sectors..."
                             )
-                    block_offset += count
-                    rem -= count
-                    state["done_bytes"] += count * SECTOR_SIZE
+                    block_offset += step
+                    rem -= step
+                    state["done_bytes"] += step * SECTOR_SIZE
                     emit_progress(fname)
             files_written += 1
             bad_blocks = padded_by_file.get(fname, 0)
@@ -462,7 +483,7 @@ def rip_disc(
         if vmg_menu_parts:
             _copy_vob_parts(
                 lib, dvd, 0, DVD_READ_MENU_VOBS, vmg_menu_parts,
-                video_ts_dir, report, state, log, chunk_blocks,
+                video_ts_dir, report, state, log, chunk_blocks, src=src,
             )
 
         for vts in range(1, num_vts + 1):
@@ -486,11 +507,11 @@ def rip_disc(
 
             menu_written = _copy_vob_parts(
                 lib, dvd, vts, DVD_READ_MENU_VOBS, m_parts,
-                video_ts_dir, report, state, log, chunk_blocks,
+                video_ts_dir, report, state, log, chunk_blocks, src=src,
             )
             title_written = _copy_vob_parts(
                 lib, dvd, vts, DVD_READ_TITLE_VOBS, t_parts,
-                video_ts_dir, report, state, log, chunk_blocks,
+                video_ts_dir, report, state, log, chunk_blocks, src=src,
             )
             if t_parts and title_written == 0:
                 if menu_written == 0:
