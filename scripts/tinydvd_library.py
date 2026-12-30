@@ -42,7 +42,8 @@ SUB_RUNNING = 1
 SUB_DONE = 2
 SUB_ERROR = 3
 
-IMPORT_MAX_LOGS = 64
+IMPORT_MAX_LOGS = 250
+IMPORT_LOG_KEEP = 20
 SOURCE_DETECT_TTL_SEC = 5.0
 
 IMPORT_STATE_NAMES = {
@@ -313,6 +314,77 @@ def _tree_size(path: str) -> int:
             except OSError:
                 pass
     return total
+
+
+def import_logs_dir() -> str:
+    if sys.platform == "darwin":
+        return os.path.expanduser("~/Library/Logs/tinydvd")
+    return os.path.join(
+        os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state"),
+        "tinydvd",
+        "logs",
+    )
+
+
+def _prune_old_import_logs(log_dir: str, keep: int = IMPORT_LOG_KEEP) -> None:
+    try:
+        entries = []
+        for entry in os.scandir(log_dir):
+            if entry.is_file() and entry.name.startswith("import-") and entry.name.endswith(".log"):
+                try:
+                    entries.append((entry.stat().st_mtime, entry.path))
+                except OSError:
+                    continue
+        if len(entries) <= keep:
+            return
+        entries.sort(key=lambda item: item[0], reverse=True)
+        for _, old_path in entries[keep:]:
+            try:
+                os.unlink(old_path)
+            except OSError:
+                pass
+    except OSError:
+        pass
+
+
+def _open_import_log(stem: str):
+    """Open a new persistent import log file; returns (path, file_obj) or ('', None)."""
+    try:
+        log_dir = import_logs_dir()
+        os.makedirs(log_dir, exist_ok=True)
+        safe = re.sub(r"[^A-Za-z0-9._-]+", "_", (stem or "").strip()).strip("._-")[:48] or "dvd"
+        stamp = time.strftime("%Y%m%d-%H%M%S")
+        path = os.path.join(log_dir, f"import-{stamp}-{safe}.log")
+        idx = 2
+        while os.path.exists(path):
+            path = os.path.join(log_dir, f"import-{stamp}-{safe}-{idx}.log")
+            idx += 1
+        fh = open(path, "w", encoding="utf-8", errors="replace", buffering=1)
+        _prune_old_import_logs(log_dir, IMPORT_LOG_KEEP)
+        return path, fh
+    except OSError:
+        return "", None
+
+
+def _latest_import_log_path() -> str:
+    try:
+        log_dir = import_logs_dir()
+        if not os.path.isdir(log_dir):
+            return ""
+        best_mtime = -1.0
+        best_path = ""
+        for entry in os.scandir(log_dir):
+            if entry.is_file() and entry.name.startswith("import-") and entry.name.endswith(".log"):
+                try:
+                    mt = entry.stat().st_mtime
+                except OSError:
+                    continue
+                if mt > best_mtime:
+                    best_mtime = mt
+                    best_path = entry.path
+        return best_path
+    except OSError:
+        return ""
 
 
 def _terminate_process_group(proc: subprocess.Popen, grace_sec: float = 1.5) -> None:
@@ -1000,6 +1072,8 @@ class TinyDVDLibrary:
         self.imp_result_disc_path: str = ""
         self.imp_result_title: str = ""
         self.imp_logs: list[str] = []
+        self.imp_log_path: str = ""
+        self._imp_log_file = None
         # Automatic subtitle job state
         self.sub_state: int = SUB_IDLE
         self.sub_active: bool = False
@@ -1376,14 +1450,56 @@ class TinyDVDLibrary:
             except Exception:
                 traceback.print_exc()
 
+    def _close_import_log_locked(self) -> None:
+        fh = self._imp_log_file
+        self._imp_log_file = None
+        if fh is not None:
+            try:
+                fh.flush()
+                fh.close()
+            except OSError:
+                pass
+
+    def _write_log_line_locked(self, line: str) -> None:
+        fh = self._imp_log_file
+        if fh is not None:
+            try:
+                fh.write(line + "\n")
+            except OSError:
+                pass
+
     def _append_log(self, line: str) -> None:
         clean = (line or "").rstrip("\r\n")
         if not clean:
             return
         with self.import_lock:
+            self._write_log_line_locked(clean)
             self.imp_logs.append(clean[:255])
             if len(self.imp_logs) > IMPORT_MAX_LOGS:
                 self.imp_logs = self.imp_logs[-IMPORT_MAX_LOGS:]
+
+    def read_import_log(self, max_bytes: int = 8 * 1024 * 1024) -> tuple[str, bytes] | None:
+        with self.import_lock:
+            path = self.imp_log_path
+            fh = self._imp_log_file
+            if fh is not None:
+                try:
+                    fh.flush()
+                except OSError:
+                    pass
+        if not path or not os.path.isfile(path):
+            path = _latest_import_log_path()
+        if not path or not os.path.isfile(path):
+            return None
+        try:
+            size = os.path.getsize(path)
+            with open(path, "rb") as f:
+                if size > max_bytes:
+                    f.seek(size - max_bytes)
+                data = f.read(max_bytes)
+            return os.path.basename(path), data
+        except OSError:
+            return None
 
     def _default_source(self, *, allow_probe: bool = True, first_wait_sec: float = 0.5) -> tuple[str, str]:
         """detect_default_source() on a background thread so a stalled drive never hangs the server."""
@@ -1442,6 +1558,10 @@ class TinyDVDLibrary:
         def_src, def_title = self._default_source(allow_probe=not active)
         snap["default_source"] = def_src
         snap["default_title"] = def_title
+        log_path = self.imp_log_path or _latest_import_log_path()
+        snap["log_path"] = log_path
+        snap["has_log"] = bool(log_path)
+        snap["log_name"] = os.path.basename(log_path) if log_path else ""
         return snap
 
     def _import_out_dir(self) -> str:
@@ -1728,16 +1848,23 @@ class TinyDVDLibrary:
             self.imp_result_disc_path = ""
             self.imp_result_title = ""
             self.imp_logs = []
+            self._close_import_log_locked()
+            self.imp_log_path, self._imp_log_file = _open_import_log(stem)
             # Always say what drive detection found (and which import code this
             # is), so a log shows whether the drive was used and why
-            self.imp_logs.append(f">>> Import (drive-check 3): source {src}")
+            header_lines = [f">>> Import (drive-check 3): source {src}"]
             if is_device_path(src):
-                self.imp_logs.append(">>> That's a drive; ripping the disc in it")
+                header_lines.append(">>> That's a drive; ripping the disc in it")
             elif rip_src != src:
-                self.imp_logs.append(f">>> That's the disc in {rip_src}; ripping it from the drive "
-                                     "(encrypted discs can't be read as files)")
+                header_lines.append(f">>> That's the disc in {rip_src}; ripping it from the drive "
+                                    "(encrypted discs can't be read as files)")
             else:
-                self.imp_logs.append(f">>> Not a disc in a drive ({describe_source_device(src)}); reading it as files")
+                header_lines.append(f">>> Not a disc in a drive ({describe_source_device(src)}); reading it as files")
+            if self.imp_log_path:
+                header_lines.append(f">>> Full log: {self.imp_log_path}")
+            for hline in header_lines:
+                self._write_log_line_locked(hline)
+                self.imp_logs.append(hline[:255])
 
         self._notify_import_change()
         t = threading.Thread(
@@ -1980,6 +2107,9 @@ class TinyDVDLibrary:
                 self.imp_result_disc_id = res_id
                 self.imp_result_disc_path = final_archive
                 self.imp_result_title = res_title
+                self._write_log_line_locked(f">>> Import complete: {final_archive}")
+                if warn_summary:
+                    self._write_log_line_locked(f">>> {warn_summary}")
             self._notify_import_change()
         except Exception as exc:
             with self.import_lock:
@@ -1992,8 +2122,12 @@ class TinyDVDLibrary:
                 if not self.imp_cancel_requested and _nearly_full(os.path.dirname(desired_output) or "."):
                     msg += " The disk is full, which is the likely cause: free up some space and try again."
                 self.imp_error_msg = msg[:511]
+                prefix = "Import cancelled" if self.imp_cancel_requested else "Import failed"
+                self._write_log_line_locked(f">>> {prefix}: {msg}")
             self._notify_import_change()
         finally:
+            with self.import_lock:
+                self._close_import_log_locked()
             if rip_tmp_dir and os.path.isdir(rip_tmp_dir):
                 shutil.rmtree(rip_tmp_dir, ignore_errors=True)
 
@@ -2021,6 +2155,8 @@ class TinyDVDLibrary:
             t = self.imp_thread
         if t and t.is_alive():
             t.join(timeout=2.0)
+        with self.import_lock:
+            self._close_import_log_locked()
         with self.sub_lock:
             st = self.sub_thread
         if st and st.is_alive():

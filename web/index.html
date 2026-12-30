@@ -978,6 +978,7 @@
       </div>
 
       <div class="import-actions">
+        <a id="btn-full-import-log" class="hud-btn" href="/api/import/log" target="_blank" rel="noopener" style="display:none; text-decoration:none;">Full Log</a>
         <button id="btn-cancel-import" class="import-btn-danger" style="display:none;">Cancel Import</button>
         <button id="btn-done-import" class="hud-btn">Close</button>
         <button id="btn-start-import" class="import-btn-primary">Start Import</button>
@@ -2199,6 +2200,7 @@
       btnStartImport.style.visibility = '';
     }
     const btnCancelImport = document.getElementById('btn-cancel-import');
+    const btnFullImportLog = document.getElementById('btn-full-import-log');
     const btnPlayImported = document.getElementById('btn-play-imported');
     const btnOpenImport = document.getElementById('btn-open-import');
     const importSourceHint = document.getElementById('import-source-hint');
@@ -2258,6 +2260,7 @@
         btnStartImport.style.display = 'inline-block';
         btnStartImport.disabled = false;
         btnCancelImport.style.display = 'none';
+        if (btnFullImportLog) btnFullImportLog.style.display = 'none';
         btnPlayImported.style.display = 'none';
         importErrorMsg.style.display = 'none';
         importErrorMsg.classList.remove('import-warning-msg');
@@ -2300,6 +2303,7 @@
         btnStartImport.style.display = isActive ? 'none' : 'inline-block';
         btnStartImport.disabled = false;
         btnCancelImport.style.display = isActive ? 'inline-block' : 'none';
+        if (btnFullImportLog) btnFullImportLog.style.display = data.has_log ? 'inline-block' : 'none';
         // Closing the dialog doesn't stop an import; say so while one runs
         btnDoneImport.textContent = isActive ? 'Hide' : 'Close';
         btnDoneImport.title = isActive ? 'The import keeps going; reopen it from the Importing DVD button' : '';

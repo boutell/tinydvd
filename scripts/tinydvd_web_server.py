@@ -665,6 +665,7 @@ class TinyDVDRequestHandler(BaseHTTPRequestHandler):
                 "/api/library": self._get_library,
                 "/api/library/events": self._handle_sse,
                 "/api/import/status": self._get_import_status,
+                "/api/import/log": self._get_import_log,
                 "/api/subtitles/status": self._get_subtitle_status,
             }.get(path)
             if path in HTML_ROUTES or path.startswith("/player"):
@@ -760,10 +761,30 @@ class TinyDVDRequestHandler(BaseHTTPRequestHandler):
             self._send_json(200, "OK", {"enabled": False, "state": "idle", "active": False})
             return
         st = app.library.get_import_status()
-        for private in ("state_code", "start_time", "result_disc_path"):
+        for private in ("state_code", "start_time", "result_disc_path", "log_path"):
             st.pop(private, None)
         st["enabled"] = True
         self._send_json(200, "OK", st)
+
+    def _get_import_log(self, app: "TinyDVDWebServer") -> None:
+        if not app.allow_import:
+            self._send_error_text(403, "Web import is turned off on this server")
+            return
+        res = app.library.read_import_log()
+        if not res:
+            self._send_error_text(404, "No import log available")
+            return
+        fname, data = res
+        self._send_bytes(
+            200,
+            "OK",
+            "text/plain; charset=utf-8",
+            data,
+            extra_headers={
+                "Cache-Control": "no-store",
+                "Content-Disposition": f'inline; filename="{fname}"',
+            },
+        )
 
     def _post_import_start(self, app: "TinyDVDWebServer", body: dict) -> None:
         if not app.allow_import:

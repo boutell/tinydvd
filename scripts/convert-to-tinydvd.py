@@ -1235,6 +1235,7 @@ def transcode_video(vob_paths, qpfile_path, output_mkv, keyframe_times=None, crf
         "ffmpeg", "-nostdin", "-y", "-hide_banner", "-loglevel", "error", "-nostats", "-progress", "pipe:1",
         "-fflags", "+discardcorrupt", "-err_detect", "ignore_err",
         "-probesize", "50M", "-analyzeduration", "50M",
+        "-f", "mpeg",
         "-i", input_spec,
         *filler_inputs,
         "-map", "0:v:0",
@@ -1409,8 +1410,38 @@ def _vob_input_spec(vob_paths):
     return "concat:" + "|".join(os.path.abspath(p) for p in vob_paths)
 
 
+def _cleanup_failed_video(output_dir, base_name, vts_id=None):
+    """Remove partial artifacts for a single failed menu or title without touching sibling videos."""
+    candidates = [
+        work_path(output_dir, f"{base_name}_VIDEO.mp4"),
+        captions_path(work_path(output_dir, f"{base_name}_VIDEO.mp4")),
+        os.path.join(output_dir, f"{base_name}_VIDEO.mp4"),
+    ]
+    if vts_id is not None:
+        candidates.append(os.path.join(output_dir, f"vts_{vts_id:02d}_keyframes.txt"))
+    audio_re = re.compile(rf"^{re.escape(base_name)}_AUDIO_\d+\.mp4$", re.IGNORECASE)
+    if vts_id is not None:
+        mvob_re = re.compile(rf"^{re.escape(base_name)}_[1-9]\d*\.mvob$", re.IGNORECASE)
+    else:
+        mvob_re = re.compile(rf"^{re.escape(base_name)}\.mvob$", re.IGNORECASE)
+    try:
+        for fname in os.listdir(output_dir):
+            if audio_re.match(fname) or mvob_re.match(fname):
+                candidates.append(os.path.join(output_dir, fname))
+    except OSError:
+        pass
+    for path in candidates:
+        with contextlib.suppress(OSError):
+            os.remove(path)
+
+
+def _record_skipped_video(label, skipped_videos):
+    if skipped_videos is not None and label not in skipped_videos:
+        skipped_videos.append(label)
+
+
 def process_vmgm(input_dir, output_dir, fps=None, crf=18, preset="slow", sar=None, keep_audio=False, progress=None,
-                 damaged_ranges=None):
+                 damaged_ranges=None, skipped_videos=None):
     """Process VIDEO_TS.VOB (VMGM domain) if present."""
     vmgm_vobs = find_dvd_files(input_dir, "VIDEO_TS.VOB")
     if not vmgm_vobs:
@@ -1425,40 +1456,49 @@ def process_vmgm(input_dir, output_dir, fps=None, crf=18, preset="slow", sar=Non
             print("[warning] VMGM menu has no decodable video (damaged or empty VOBs); skipping menu")
             if progress is not None:
                 progress.finish_unit(_vob_bytes(vmgm_vobs))
+            _record_skipped_video("VIDEO_TS", skipped_videos)
             return
         if raw_dmg:
             _record_damaged_ranges("VIDEO_TS", raw_dmg, damaged_ranges)
         output_mkv = work_path(output_dir, "VIDEO_TS_VIDEO.mp4")
         audio_ids = audio_track_ids(dvd_audio_stream_ids(input_dir, "VIDEO_TS.IFO", 0x102),
                                     present_audio_ids(vmgm_vobs[0]))
-        transcode_video(
-            vob_paths=vmgm_vobs,
-            qpfile_path=None,
-            output_mkv=output_mkv,
-            crf=crf,
-            preset=preset,
-            sar=sar,
-            segments=segments,
-            is_menu=True,
-            rate=rate,
-            audio_ids=audio_ids,
-            label="VMGM menu",
-            progress=progress
-        )
-        if progress is not None:
-            progress.status("Splitting VMGM menu into MP4 tracks...")
-        finish_video(output_mkv, output_dir, "VIDEO_TS_VIDEO.mp4")
-        if progress is not None:
-            progress.status("Writing VMGM menu navigation data...")
-        emit_mvob_files(vmgm_vobs, 0, vobus, output_dir, keep_audio=keep_audio)
+        try:
+            transcode_video(
+                vob_paths=vmgm_vobs,
+                qpfile_path=None,
+                output_mkv=output_mkv,
+                crf=crf,
+                preset=preset,
+                sar=sar,
+                segments=segments,
+                is_menu=True,
+                rate=rate,
+                audio_ids=audio_ids,
+                label="VMGM menu",
+                progress=progress
+            )
+            if progress is not None:
+                progress.status("Splitting VMGM menu into MP4 tracks...")
+            finish_video(output_mkv, output_dir, "VIDEO_TS_VIDEO.mp4")
+            if progress is not None:
+                progress.status("Writing VMGM menu navigation data...")
+            emit_mvob_files(vmgm_vobs, 0, vobus, output_dir, keep_audio=keep_audio)
+        except RuntimeError as e:
+            print(f"[warning] Could not decode VMGM menu (damaged video: {e}); skipping menu")
+            _cleanup_failed_video(output_dir, "VIDEO_TS")
+            if progress is not None:
+                progress.finish_unit(_vob_bytes(vmgm_vobs))
+            _record_skipped_video("VIDEO_TS", skipped_videos)
     else:
         print("[warning] VMGM menu has no navigation packs (damaged or empty VOBs); skipping menu")
         if progress is not None:
             progress.finish_unit(_vob_bytes(vmgm_vobs))
+        _record_skipped_video("VIDEO_TS", skipped_videos)
 
 
 def process_vts(input_dir, output_dir, vts_id, fps=None, crf=18, preset="slow", tune="film", sar=None, keep_audio=False, progress=None,
-                damaged_ranges=None):
+                damaged_ranges=None, skipped_videos=None):
     print(f"\n=== Processing Video Title Set VTS_{vts_id:02d} ===")
 
     vob_files = find_dvd_files(input_dir, f"VTS_{vts_id:02d}_[1-9]*.VOB")
@@ -1479,36 +1519,45 @@ def process_vts(input_dir, output_dir, vts_id, fps=None, crf=18, preset="slow", 
                 print(f"[warning] VTS_{vts_id:02d} menu has no decodable video (damaged or empty VOBs); skipping menu")
                 if progress is not None:
                     progress.finish_unit(_vob_bytes(menu_vobs))
+                _record_skipped_video(f"VTS_{vts_id:02d}_0", skipped_videos)
             else:
                 if menu_raw_dmg:
                     _record_damaged_ranges(f"VTS_{vts_id:02d}_0", menu_raw_dmg, damaged_ranges)
                 menu_mkv = work_path(output_dir, f"VTS_{vts_id:02d}_0_VIDEO.mp4")
                 menu_audio = audio_track_ids(dvd_audio_stream_ids(input_dir, f"VTS_{vts_id:02d}_0.IFO", 0x102),
                                              present_audio_ids(menu_vobs[0]))
-                transcode_video(
-                    vob_paths=menu_vobs,
-                    qpfile_path=None,
-                    output_mkv=menu_mkv,
-                    crf=crf,
-                    preset=preset,
-                    sar=sar,
-                    segments=menu_segments,
-                    is_menu=True,
-                    rate=menu_rate,
-                    audio_ids=menu_audio,
-                    label=f"VTS_{vts_id:02d} menu",
-                    progress=progress
-                )
-                if progress is not None:
-                    progress.status(f"Splitting VTS_{vts_id:02d} menu into MP4 tracks...")
-                finish_video(menu_mkv, output_dir, f"VTS_{vts_id:02d}_0_VIDEO.mp4")
-                if progress is not None:
-                    progress.status(f"Writing VTS_{vts_id:02d} menu navigation data...")
-                emit_mvob_files(menu_vobs, vts_id, menu_vobus, output_dir, keep_audio=keep_audio)
+                try:
+                    transcode_video(
+                        vob_paths=menu_vobs,
+                        qpfile_path=None,
+                        output_mkv=menu_mkv,
+                        crf=crf,
+                        preset=preset,
+                        sar=sar,
+                        segments=menu_segments,
+                        is_menu=True,
+                        rate=menu_rate,
+                        audio_ids=menu_audio,
+                        label=f"VTS_{vts_id:02d} menu",
+                        progress=progress
+                    )
+                    if progress is not None:
+                        progress.status(f"Splitting VTS_{vts_id:02d} menu into MP4 tracks...")
+                    finish_video(menu_mkv, output_dir, f"VTS_{vts_id:02d}_0_VIDEO.mp4")
+                    if progress is not None:
+                        progress.status(f"Writing VTS_{vts_id:02d} menu navigation data...")
+                    emit_mvob_files(menu_vobs, vts_id, menu_vobus, output_dir, keep_audio=keep_audio)
+                except RuntimeError as e:
+                    print(f"[warning] Could not decode VTS_{vts_id:02d} menu (damaged video: {e}); skipping menu")
+                    _cleanup_failed_video(output_dir, f"VTS_{vts_id:02d}_0")
+                    if progress is not None:
+                        progress.finish_unit(_vob_bytes(menu_vobs))
+                    _record_skipped_video(f"VTS_{vts_id:02d}_0", skipped_videos)
         else:
             print(f"[warning] VTS_{vts_id:02d} menu has no navigation packs (damaged or empty VOBs); skipping menu")
             if progress is not None:
                 progress.finish_unit(_vob_bytes(menu_vobs))
+            _record_skipped_video(f"VTS_{vts_id:02d}_0", skipped_videos)
 
     if not vob_files:
         return
@@ -1521,6 +1570,7 @@ def process_vts(input_dir, output_dir, vts_id, fps=None, crf=18, preset="slow", 
         print(f"[warning] VTS_{vts_id:02d} has no decodable video (damaged or empty VOBs); skipping title set")
         if progress is not None:
             progress.finish_unit(_vob_bytes(vob_files))
+        _record_skipped_video(f"VTS_{vts_id:02d}", skipped_videos)
         return
     if title_raw_dmg:
         _record_damaged_ranges(f"VTS_{vts_id:02d}", title_raw_dmg, damaged_ranges)
@@ -1541,30 +1591,37 @@ def process_vts(input_dir, output_dir, vts_id, fps=None, crf=18, preset="slow", 
 
     output_mkv = work_path(output_dir, f"VTS_{vts_id:02d}_VIDEO.mp4")
     title_audio = dvd_audio_stream_ids(input_dir, f"VTS_{vts_id:02d}_0.IFO", 0x202)
-    transcode_video(
-        vob_paths=vob_files,
-        qpfile_path=qpfile_path,
-        output_mkv=output_mkv,
-        keyframe_times=unique_times,
-        crf=crf,
-        preset=preset,
-        tune=tune,
-        sar=sar,
-        segments=segments,
-        is_menu=False,
-        rate=title_rate,
-        audio_ids=title_audio,
-        label=f"VTS_{vts_id:02d}",
-        progress=progress
-    )
-    if progress is not None:
-        progress.status(f"Splitting VTS_{vts_id:02d} into MP4 tracks...")
-    finish_video(output_mkv, output_dir, f"VTS_{vts_id:02d}_VIDEO.mp4")
+    try:
+        transcode_video(
+            vob_paths=vob_files,
+            qpfile_path=qpfile_path,
+            output_mkv=output_mkv,
+            keyframe_times=unique_times,
+            crf=crf,
+            preset=preset,
+            tune=tune,
+            sar=sar,
+            segments=segments,
+            is_menu=False,
+            rate=title_rate,
+            audio_ids=title_audio,
+            label=f"VTS_{vts_id:02d}",
+            progress=progress
+        )
+        if progress is not None:
+            progress.status(f"Splitting VTS_{vts_id:02d} into MP4 tracks...")
+        finish_video(output_mkv, output_dir, f"VTS_{vts_id:02d}_VIDEO.mp4")
 
-    # Emit compact MVOB files
-    if progress is not None:
-        progress.status(f"Writing VTS_{vts_id:02d} navigation data...")
-    emit_mvob_files(vob_files, vts_id, vobus, output_dir, keep_audio=keep_audio)
+        # Emit compact MVOB files
+        if progress is not None:
+            progress.status(f"Writing VTS_{vts_id:02d} navigation data...")
+        emit_mvob_files(vob_files, vts_id, vobus, output_dir, keep_audio=keep_audio)
+    except RuntimeError as e:
+        print(f"[warning] Could not decode VTS_{vts_id:02d} (damaged video: {e}); skipping title set")
+        _cleanup_failed_video(output_dir, f"VTS_{vts_id:02d}", vts_id=vts_id)
+        if progress is not None:
+            progress.finish_unit(_vob_bytes(vob_files))
+        _record_skipped_video(f"VTS_{vts_id:02d}", skipped_videos)
 
 
 @contextlib.contextmanager
@@ -1749,23 +1806,28 @@ def run_conversion_to_dir(raw_input, target_dir, args):
         )
 
         damaged_ranges = []
+        skipped_videos = []
         if args.vts is not None:
             if args.vts == 0:
                 process_vmgm(input_path, target_dir, args.fps, args.crf, args.preset, args.sar,
-                             keep_audio=args.keep_mvob_audio, progress=tracker, damaged_ranges=damaged_ranges)
+                             keep_audio=args.keep_mvob_audio, progress=tracker,
+                             damaged_ranges=damaged_ranges, skipped_videos=skipped_videos)
             else:
                 process_vts(input_path, target_dir, args.vts, args.fps, args.crf, args.preset, args.tune,
-                            args.sar, keep_audio=args.keep_mvob_audio, progress=tracker, damaged_ranges=damaged_ranges)
+                            args.sar, keep_audio=args.keep_mvob_audio, progress=tracker,
+                            damaged_ranges=damaged_ranges, skipped_videos=skipped_videos)
         else:
             process_vmgm(input_path, target_dir, args.fps, args.crf, args.preset, args.sar,
-                         keep_audio=args.keep_mvob_audio, progress=tracker, damaged_ranges=damaged_ranges)
+                         keep_audio=args.keep_mvob_audio, progress=tracker,
+                         damaged_ranges=damaged_ranges, skipped_videos=skipped_videos)
             for vid in vts_ids:
                 process_vts(input_path, target_dir, vid, args.fps, args.crf, args.preset, args.tune,
-                            args.sar, keep_audio=args.keep_mvob_audio, progress=tracker, damaged_ranges=damaged_ranges)
+                            args.sar, keep_audio=args.keep_mvob_audio, progress=tracker,
+                            damaged_ranges=damaged_ranges, skipped_videos=skipped_videos)
 
         if non_empty and not any(tinydvd_mp4.VIDEO_MEMBER_RE.match(f) for f in os.listdir(target_dir)):
             raise RuntimeError("No decodable video could be recovered from the disc.")
-        return damaged_ranges
+        return damaged_ranges, skipped_videos
 
 
 def output_candidates(desired_path, year):
@@ -1954,7 +2016,7 @@ def main():
     print(f"Input:  {raw_input}")
     print(f"Output: {output_path}")
 
-    def lookup_meta(source_dir, damaged_ranges=None):
+    def lookup_meta(source_dir, damaged_ranges=None, skipped_videos=None):
         """Metadata for the archive: looked up online, or the source's own."""
         existing = tinydvd_archive.read_metadata(source_dir)
         meta = existing
@@ -1974,6 +2036,9 @@ def main():
         if damaged_ranges:
             meta = dict(meta) if meta else {}
             meta["damaged_ranges"] = list(damaged_ranges)
+        if skipped_videos:
+            meta = dict(meta) if meta else {}
+            meta["skipped_videos"] = list(skipped_videos)
         return meta
 
     replace = confirm_replace(output_path, is_single_file, args.replace)
@@ -1985,14 +2050,16 @@ def main():
             output_path = build_archive(raw_input, output_path, lookup_meta(raw_input), replace)
         else:
             with tempfile.TemporaryDirectory(prefix=".tdvd_stage_", dir=parent_dir) as stage_dir:
-                damaged_ranges = run_conversion_to_dir(raw_input, stage_dir, args)
+                damaged_ranges, skipped_videos = run_conversion_to_dir(raw_input, stage_dir, args)
                 if args.delete_rip_before_packaging:
                     _delete_temporary_rip(raw_input)
-                output_path = build_archive(stage_dir, output_path, lookup_meta(stage_dir, damaged_ranges), replace)
+                output_path = build_archive(
+                    stage_dir, output_path, lookup_meta(stage_dir, damaged_ranges, skipped_videos), replace
+                )
     else:
-        damaged_ranges = run_conversion_to_dir(raw_input, output_path, args)
-        meta = lookup_meta(output_path, damaged_ranges)
-        if meta and (not args.skip_enrichment or args.rip_warning or damaged_ranges):
+        damaged_ranges, skipped_videos = run_conversion_to_dir(raw_input, output_path, args)
+        meta = lookup_meta(output_path, damaged_ranges, skipped_videos)
+        if meta and (not args.skip_enrichment or args.rip_warning or damaged_ranges or skipped_videos):
             tinydvd_metadata.write_metadata(output_path, meta)
 
     print(f"[output] Final archive: {output_path}")

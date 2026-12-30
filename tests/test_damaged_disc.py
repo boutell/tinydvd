@@ -809,6 +809,142 @@ def test_rip_backoff_ejection_and_nonblocking_status(tmpdir: str) -> None:
     print("  - exponential backoff, mid-rip ejection abort, non-blocking status: OK")
 
 
+def test_per_vts_encode_failure_preserves_good_vts_and_full_log(tmpdir: str) -> None:
+    print("[10/10] Per-VTS encode failure survival, -f mpeg leading zeroes, and full import log...")
+    # 1. Real ffmpeg -f mpeg on a VOB with 64 KB of leading zero padding
+    lead_src = os.path.join(tmpdir, "leading_zero_src.mpg")
+    lead_vob = os.path.join(tmpdir, "leading_zero.vob")
+    _make_dvd_mpeg(lead_src, duration=2.0, flash_at=None)
+    with open(lead_vob, "wb") as f:
+        f.write(b"\x00" * (64 * 1024))
+        f.write(open(lead_src, "rb").read())
+    lead_out = os.path.join(tmpdir, "lead_out")
+    os.makedirs(lead_out)
+    lead_work = converter.work_path(lead_out, "VTS_01_VIDEO.mp4")
+    converter.transcode_video([lead_vob], None, lead_work, crf=30, preset="veryfast")
+    assert os.path.isfile(lead_work) and os.path.getsize(lead_work) > 0
+
+    # 2. Per-VTS encode failure cleans up only the failed title, preserving VTS_01 and VTS_02 menu
+    src_dvd = os.path.join(tmpdir, "dvd_partial_fail")
+    vts_dir = os.path.join(src_dvd, "VIDEO_TS")
+    os.makedirs(vts_dir)
+    for name, magic, ac in (
+        ("VIDEO_TS.IFO", b"DVDVIDEO-VMG", 0),
+        ("VIDEO_TS.BUP", b"DVDVIDEO-VMG", 0),
+        ("VTS_01_0.IFO", b"DVDVIDEO-VTS", 1),
+        ("VTS_01_0.BUP", b"DVDVIDEO-VTS", 1),
+        ("VTS_02_0.IFO", b"DVDVIDEO-VTS", 1),
+        ("VTS_02_0.BUP", b"DVDVIDEO-VTS", 1),
+    ):
+        with open(os.path.join(vts_dir, name), "wb") as f:
+            f.write(_make_ifo(magic, num_vts=2, title_audio_count=ac))
+    shutil.copy(lead_src, os.path.join(vts_dir, "VTS_01_1.VOB"))
+    shutil.copy(lead_src, os.path.join(vts_dir, "VTS_02_1.VOB"))
+
+    stage_dir = os.path.join(tmpdir, "stage_partial_fail")
+    os.makedirs(stage_dir)
+    # Seed a sibling VTS_02 menu file to verify cleanup of VTS_02 doesn't touch VTS_02_0_*
+    sentinel_menu_v = os.path.join(stage_dir, "VTS_02_0_VIDEO.mp4")
+    sentinel_menu_m = os.path.join(stage_dir, "VTS_02_0.mvob")
+    with open(sentinel_menu_v, "wb") as f:
+        f.write(b"menu")
+    with open(sentinel_menu_m, "wb") as f:
+        f.write(b"mvob")
+
+    orig_transcode = converter.transcode_video
+
+    def fail_vts02(*args, **kwargs):
+        if kwargs.get("label") == "VTS_02":
+            # Leave partial artifacts behind to ensure _cleanup_failed_video removes them
+            out_mkv = kwargs.get("output_mkv") or args[2]
+            with open(out_mkv, "wb") as f:
+                f.write(b"partial")
+            with open(os.path.join(stage_dir, "VTS_02_VIDEO.mp4"), "wb") as f:
+                f.write(b"partial")
+            with open(os.path.join(stage_dir, "VTS_02_AUDIO_1.mp4"), "wb") as f:
+                f.write(b"partial")
+            with open(os.path.join(stage_dir, "VTS_02_1.mvob"), "wb") as f:
+                f.write(b"partial")
+            raise RuntimeError("FFmpeg transcode failed with exit code 1")
+        return orig_transcode(*args, **kwargs)
+
+    import argparse
+    ns = argparse.Namespace(
+        vts=None, fps=None, crf=30, preset="veryfast", tune="film", sar=None, keep_mvob_audio=False
+    )
+    try:
+        converter.transcode_video = fail_vts02
+        _dmg, skipped = converter.run_conversion_to_dir(src_dvd, stage_dir, ns)
+    finally:
+        converter.transcode_video = orig_transcode
+
+    assert skipped == ["VTS_02"], skipped
+    assert os.path.isfile(os.path.join(stage_dir, "VTS_01_VIDEO.mp4"))
+    assert os.path.isfile(os.path.join(stage_dir, "VTS_01_AUDIO_1.mp4"))
+    assert os.path.isfile(os.path.join(stage_dir, "VTS_01_1.mvob"))
+    for gone in (
+        "VTS_02_VIDEO.mp4",
+        "VTS_02_AUDIO_1.mp4",
+        "VTS_02_1.mvob",
+        "vts_02_keyframes.txt",
+        converter.work_path(stage_dir, "VTS_02_VIDEO.mp4"),
+    ):
+        p = gone if os.path.isabs(gone) else os.path.join(stage_dir, gone)
+        assert not os.path.exists(p), f"expected failed VTS_02 artifact removed: {p}"
+    assert os.path.isfile(sentinel_menu_v) and os.path.isfile(sentinel_menu_m)
+
+    # 3. Full import log persistence (untruncated past IMPORT_MAX_LOGS), reload across instances, pruning
+    logs_dir = os.path.join(tmpdir, "import_logs")
+    lib_dir = os.path.join(tmpdir, "log_lib")
+    os.makedirs(lib_dir)
+    orig_logs_dir = tinydvd_library.import_logs_dir
+    try:
+        tinydvd_library.import_logs_dir = lambda: logs_dir
+        lib = tinydvd_library.TinyDVDLibrary(lib_dir)
+        log_path, log_fh = tinydvd_library._open_import_log("My Damaged DVD")
+        assert log_path and log_fh is not None
+        with lib.import_lock:
+            lib.imp_log_path = log_path
+            lib._imp_log_file = log_fh
+        long_suffix = "x" * 300
+        total_lines = tinydvd_library.IMPORT_MAX_LOGS + 75
+        for i in range(total_lines):
+            lib._append_log(f"line {i:03d} {long_suffix}")
+        assert len(lib.imp_logs) == tinydvd_library.IMPORT_MAX_LOGS
+        assert len(lib.imp_logs[0]) == 255
+        res = lib.read_import_log()
+        assert res is not None
+        fname, data = res
+        disk_lines = data.decode("utf-8").splitlines()
+        assert fname == os.path.basename(log_path)
+        assert len(disk_lines) == total_lines, len(disk_lines)
+        assert disk_lines[0] == f"line 000 {long_suffix}"
+        assert disk_lines[-1] == f"line {total_lines - 1:03d} {long_suffix}"
+        lib.destroy()
+
+        # Fresh instance discovers the latest log on disk
+        lib2 = tinydvd_library.TinyDVDLibrary(lib_dir)
+        try:
+            res2 = lib2.read_import_log()
+            assert res2 is not None and res2[0] == fname
+        finally:
+            lib2.destroy()
+
+        # Pruning keeps at most IMPORT_LOG_KEEP files
+        os.makedirs(logs_dir, exist_ok=True)
+        for i in range(tinydvd_library.IMPORT_LOG_KEEP + 5):
+            p = os.path.join(logs_dir, f"import-20260101-0000{i:02d}-old.log")
+            with open(p, "w", encoding="utf-8") as f:
+                f.write("old\n")
+            os.utime(p, (1700000000 + i, 1700000000 + i))
+        tinydvd_library._prune_old_import_logs(logs_dir, tinydvd_library.IMPORT_LOG_KEEP)
+        remaining = [f for f in os.listdir(logs_dir) if f.startswith("import-") and f.endswith(".log")]
+        assert len(remaining) == tinydvd_library.IMPORT_LOG_KEEP, len(remaining)
+    finally:
+        tinydvd_library.import_logs_dir = orig_logs_dir
+    print("  - per-VTS failure survival, -f mpeg leading zeroes, full log persistence & pruning: OK")
+
+
 def main() -> int:
     print("=== Damaged disc recovery tests ===")
     if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
@@ -824,6 +960,7 @@ def main() -> int:
         test_cancel_during_c_call_and_sigkill_escalation()
         test_damaged_ranges_logging_and_metadata(tmpdir)
         test_rip_backoff_ejection_and_nonblocking_status(tmpdir)
+        test_per_vts_encode_failure_preserves_good_vts_and_full_log(tmpdir)
     print("All damaged disc recovery tests passed!")
     return 0
 

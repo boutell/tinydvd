@@ -549,6 +549,10 @@ def test_import_dvd_workflow(core: TinyDVDCore) -> None:
     print("Testing Web Server Built-in DVD Import Workflow...")
     lib_dir = tempfile.mkdtemp(prefix="tinydvd_test_lib_")
     src_dir = tempfile.mkdtemp(prefix="tinydvd_test_src_")
+    logs_dir = tempfile.mkdtemp(prefix="tinydvd_test_logs_")
+    import tinydvd_library as _lib_mod
+    orig_logs_dir = _lib_mod.import_logs_dir
+    _lib_mod.import_logs_dir = lambda: logs_dir
     try:
         create_dummy_converted_dir(
             src_dir,
@@ -582,6 +586,13 @@ def test_import_dvd_workflow(core: TinyDVDCore) -> None:
             status_data = poll_import_until_done(server)
             assert status_data["result_title"] == "Dune Imported"
             assert status_data["progress_pct"] == 100
+            assert status_data["has_log"] is True
+            assert "log_path" not in status_data
+
+            st, hdrs, log_body = http_get(server, "/api/import/log")
+            assert st == 200 and "text/plain" in hdrs.get("content-type", ""), (st, hdrs)
+            log_txt = log_body.decode("utf-8", errors="replace")
+            assert ">>> Import" in log_txt and "Final archive:" in log_txt, log_txt[:400]
 
             st, _, body = http_get(server, "/api/library")
             assert st == 200
@@ -593,8 +604,10 @@ def test_import_dvd_workflow(core: TinyDVDCore) -> None:
         finally:
             server.stop()
     finally:
+        _lib_mod.import_logs_dir = orig_logs_dir
         shutil.rmtree(lib_dir, ignore_errors=True)
         shutil.rmtree(src_dir, ignore_errors=True)
+        shutil.rmtree(logs_dir, ignore_errors=True)
 
 
 def test_duplicate_dvd_import_disambiguation(core: TinyDVDCore) -> None:
@@ -1279,6 +1292,10 @@ def test_auth_and_request_rules(core: TinyDVDCore, tdvd_path: str) -> None:
         assert lib_data["import_enabled"] is False
         assert "subtitles_available" in lib_data and "subtitle_prefs" in lib_data
         st, _, _ = http_post_json(server, "/api/import/start", {"source": "/"})
+        assert st == 403
+        st, _, _ = http_get(server, "/api/import/log", auth=False)
+        assert st == 401
+        st, _, _ = http_get(server, "/api/import/log")
         assert st == 403
         st, _, body = http_get(server, "/api/import/status")
         assert json.loads(body) ["enabled"] is False
