@@ -636,7 +636,20 @@ def _format_bytes(num_bytes: int) -> str:
     return f"{num_bytes} B"
 
 
-def _coalesce_damaged_ranges(video_label: str, raw_runs: list[dict], merge_gap_sec: float = 5.0) -> list[dict]:
+def _segments_duration_sec(segments, vobus=None) -> float:
+    total = sum(max(0.0, float(s.get("duration_sec") or 0.0)) for s in (segments or ()))
+    if total <= 0.0 and vobus:
+        last = vobus[-1]
+        total = max(0.0, (float(last.get("pts_nanos") or 0) + float(last.get("duration_nanos") or 0)) / 1e9)
+    return total
+
+
+def _coalesce_damaged_ranges(
+    video_label: str,
+    raw_runs: list[dict],
+    merge_gap_sec: float = 5.0,
+    track_duration_sec: float = 0.0,
+) -> list[dict]:
     """Merge nearby zero-padded sector runs into readable timestamp ranges."""
     merged: list[dict] = []
     for run in sorted(raw_runs, key=lambda r: (float(r["start_sec"]), float(r["end_sec"]))):
@@ -666,7 +679,7 @@ def _coalesce_damaged_ranges(video_label: str, raw_runs: list[dict], merge_gap_s
         s_sec = item["start_sec"]
         e_sec = item["end_sec"]
         sectors = item["sectors"]
-        out.append({
+        entry = {
             "video": video_label,
             "start": _format_duration(s_sec),
             "end": _format_duration(e_sec),
@@ -676,7 +689,11 @@ def _coalesce_damaged_ranges(video_label: str, raw_runs: list[dict], merge_gap_s
             "sectors": sectors,
             "bytes": sectors * SECTOR_SIZE,
             "files": item["files"],
-        })
+        }
+        if track_duration_sec > 0.0:
+            entry["track_duration"] = _format_duration(track_duration_sec)
+            entry["track_duration_sec"] = round(track_duration_sec, 1)
+        out.append(entry)
     return out
 
 
@@ -700,16 +717,34 @@ def format_damaged_range(entry: dict) -> str:
     if files:
         size_str += f" in {', '.join(files)}"
     details.append(size_str)
-    return f"Damaged media in {entry['video']} at {when} ({', '.join(details)})"
+    track_dur = entry.get("track_duration")
+    video_part = f"{entry['video']} ({track_dur})" if track_dur else entry["video"]
+    return f"Damaged media in {video_part} at {when} ({', '.join(details)})"
 
 
-def _record_damaged_ranges(video_label: str, raw_runs: list[dict], damaged_ranges_out: list[dict] | None) -> list[dict]:
-    entries = _coalesce_damaged_ranges(video_label, raw_runs)
+def _record_damaged_ranges(
+    video_label: str,
+    raw_runs: list[dict],
+    damaged_ranges_out: list[dict] | None,
+    track_duration_sec: float = 0.0,
+) -> list[dict]:
+    entries = _coalesce_damaged_ranges(video_label, raw_runs, track_duration_sec=track_duration_sec)
     for entry in entries:
         print(f"[warning] {format_damaged_range(entry)}")
         if damaged_ranges_out is not None:
             damaged_ranges_out.append(entry)
     return entries
+
+
+def _print_damage_summary(damaged_ranges: list[dict], skipped_videos: list[str]) -> None:
+    """Print grouped damage details at the end of conversion without [warning] prefixes."""
+    if not damaged_ranges and not skipped_videos:
+        return
+    print("\n[summary] Disc damage summary:")
+    for entry in damaged_ranges:
+        print(f"[summary]   - {format_damaged_range(entry)}")
+    for label in skipped_videos:
+        print(f"[summary]   - Skipped undecodable video: {label}")
 
 
 def _parse_ffmpeg_time_us(fields: dict) -> float | None:
@@ -1459,7 +1494,7 @@ def process_vmgm(input_dir, output_dir, fps=None, crf=18, preset="slow", sar=Non
             _record_skipped_video("VIDEO_TS", skipped_videos)
             return
         if raw_dmg:
-            _record_damaged_ranges("VIDEO_TS", raw_dmg, damaged_ranges)
+            _record_damaged_ranges("VIDEO_TS", raw_dmg, damaged_ranges, _segments_duration_sec(segments, vobus))
         output_mkv = work_path(output_dir, "VIDEO_TS_VIDEO.mp4")
         audio_ids = audio_track_ids(dvd_audio_stream_ids(input_dir, "VIDEO_TS.IFO", 0x102),
                                     present_audio_ids(vmgm_vobs[0]))
@@ -1522,7 +1557,12 @@ def process_vts(input_dir, output_dir, vts_id, fps=None, crf=18, preset="slow", 
                 _record_skipped_video(f"VTS_{vts_id:02d}_0", skipped_videos)
             else:
                 if menu_raw_dmg:
-                    _record_damaged_ranges(f"VTS_{vts_id:02d}_0", menu_raw_dmg, damaged_ranges)
+                    _record_damaged_ranges(
+                        f"VTS_{vts_id:02d}_0",
+                        menu_raw_dmg,
+                        damaged_ranges,
+                        _segments_duration_sec(menu_segments, menu_vobus),
+                    )
                 menu_mkv = work_path(output_dir, f"VTS_{vts_id:02d}_0_VIDEO.mp4")
                 menu_audio = audio_track_ids(dvd_audio_stream_ids(input_dir, f"VTS_{vts_id:02d}_0.IFO", 0x102),
                                              present_audio_ids(menu_vobs[0]))
@@ -1573,7 +1613,12 @@ def process_vts(input_dir, output_dir, vts_id, fps=None, crf=18, preset="slow", 
         _record_skipped_video(f"VTS_{vts_id:02d}", skipped_videos)
         return
     if title_raw_dmg:
-        _record_damaged_ranges(f"VTS_{vts_id:02d}", title_raw_dmg, damaged_ranges)
+        _record_damaged_ranges(
+            f"VTS_{vts_id:02d}",
+            title_raw_dmg,
+            damaged_ranges,
+            _segments_duration_sec(segments, vobus),
+        )
     if not keyframes:
         keyframes = [0]
 
@@ -2042,6 +2087,7 @@ def main():
         return meta
 
     replace = confirm_replace(output_path, is_single_file, args.replace)
+    damaged_ranges, skipped_videos = [], []
 
     if is_single_file:
         parent_dir = os.path.dirname(output_path) or "."
@@ -2064,6 +2110,7 @@ def main():
 
     print(f"[output] Final archive: {output_path}")
     print("\nConversion completed successfully!")
+    _print_damage_summary(damaged_ranges, skipped_videos)
 
 
 if __name__ == "__main__":

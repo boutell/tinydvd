@@ -6,9 +6,11 @@ and converter resilience on zero-padded/corrupted synthetic media.
 
 from __future__ import annotations
 
+import contextlib
 import ctypes
 import errno
 import importlib
+import io
 import json
 import os
 import re
@@ -625,6 +627,34 @@ def test_damaged_ranges_logging_and_metadata(tmpdir: str) -> None:
     assert "512 sectors / 1.0 MB in VTS_01_4.VOB, VTS_01_5.VOB" in fmt0, fmt0
     fmt1 = converter.format_damaged_range(merged[1])
     assert "Damaged media in VTS_01 at 1:08:20 (1 sector / 2.0 KB in VTS_01_5.VOB)" == fmt1, fmt1
+    assert "track_duration" not in merged[0] and "track_duration_sec" not in merged[0]
+
+    with_dur = converter._coalesce_damaged_ranges(
+        "VTS_01",
+        [{"start_sec": 6367.0, "end_sec": 6463.0, "sectors": 23981, "files": ["VTS_01_4.VOB"]}],
+        track_duration_sec=6463.0,
+    )
+    assert with_dur[0]["track_duration"] == "1:47:43", with_dur[0]
+    assert with_dur[0]["track_duration_sec"] == 6463.0, with_dur[0]
+    fmt_dur = converter.format_damaged_range(with_dur[0])
+    assert (
+        fmt_dur
+        == "Damaged media in VTS_01 (1:47:43) at 1:46:07-1:47:43 (~1:36, 23981 sectors / 46.8 MB in VTS_01_4.VOB)"
+    ), fmt_dur
+
+    buf_empty = io.StringIO()
+    with contextlib.redirect_stdout(buf_empty):
+        converter._print_damage_summary([], [])
+    assert buf_empty.getvalue() == "", buf_empty.getvalue()
+
+    buf_sum = io.StringIO()
+    with contextlib.redirect_stdout(buf_sum):
+        converter._print_damage_summary(with_dur, ["VTS_04_0"])
+    sum_out = buf_sum.getvalue()
+    assert "[summary] Disc damage summary:" in sum_out, sum_out
+    assert f"[summary]   - {fmt_dur}" in sum_out, sum_out
+    assert "[summary]   - Skipped undecodable video: VTS_04_0" in sum_out, sum_out
+    assert "[warning]" not in sum_out, sum_out
 
     # End-to-end test: convert a damaged disc and a clean copy
     src_dmg = os.path.join(tmpdir, "dvd_dmg_ranges")
@@ -670,17 +700,46 @@ def test_damaged_ranges_logging_and_metadata(tmpdir: str) -> None:
         capture_output=True, text=True, stdin=subprocess.DEVNULL,
     )
     assert res.returncode == 0, f"damaged convert failed:\n{res.stdout}\n{res.stderr}"
-    assert "[warning] Damaged media in VTS_01 at " in res.stdout, res.stdout
-    assert f"{expected_zero} sectors" in res.stdout and "VTS_01_1.VOB" in res.stdout, res.stdout
     meta = tinydvd_archive.read_metadata(out_dmg)
     ranges = meta.get("damaged_ranges")
     assert isinstance(ranges, list) and len(ranges) == 1, meta
     r0 = ranges[0]
     assert r0["video"] == "VTS_01"
+    assert isinstance(r0.get("track_duration"), str) and r0["track_duration"], r0
+    # ffmpeg -target ntsc-dvd emits NV_PCK packs with s_ptm=e_ptm=0, so scan_vts_vobus
+    # reports the fallback 0.5s duration for that synthetic fixture; verify real NV_PCK
+    # timestamps separately below.
+    assert r0.get("track_duration_sec", -1.0) > 0.0, r0
+    assert r0["track_duration_sec"] <= 7.0, r0
+    assert f"[warning] Damaged media in VTS_01 ({r0['track_duration']}) at " in res.stdout, res.stdout
+    assert f"{expected_zero} sectors" in res.stdout and "VTS_01_1.VOB" in res.stdout, res.stdout
+    done_idx = res.stdout.find("Conversion completed successfully!")
+    sum_idx = res.stdout.find("[summary] Disc damage summary:")
+    assert done_idx != -1 and sum_idx > done_idx, res.stdout
+    assert f"[summary]   - {converter.format_damaged_range(r0)}" in res.stdout[sum_idx:], res.stdout[sum_idx:]
     assert r0["sectors"] == expected_zero and r0["bytes"] == expected_zero * SECTOR_SIZE
     assert r0["files"] == ["VTS_01_1.VOB"]
     assert 0.0 <= r0["start_sec"] <= r0["end_sec"] <= 6.5, r0
     assert r0["duration_sec"] == round(r0["end_sec"] - r0["start_sec"], 1)
+
+    # Verify _segments_duration_sec + _record_damaged_ranges on realistic NV_PCK timestamps (6.0s)
+    nv_vob = os.path.join(tmpdir, "timed_nv.vob")
+    with open(nv_vob, "wb") as f:
+        f.write(_make_nv_pck(0, 2 * 90000))
+        f.write(b"\x00" * (16 * SECTOR_SIZE))
+        f.write(_make_nv_pck(2 * 90000, 6 * 90000))
+    nv_raw_dmg: list[dict] = []
+    nv_vobus, _, nv_segs = converter.scan_vts_vobus([nv_vob], 30000 / 1001, return_segments=True, damaged_out=nv_raw_dmg)
+    nv_dur = converter._segments_duration_sec(nv_segs, nv_vobus)
+    assert abs(nv_dur - 6.0) < 0.01, nv_dur
+    nv_entries: list[dict] = []
+    buf_nv = io.StringIO()
+    with contextlib.redirect_stdout(buf_nv):
+        converter._record_damaged_ranges("VTS_01", nv_raw_dmg, nv_entries, nv_dur)
+    assert len(nv_entries) == 1, nv_entries
+    assert nv_entries[0]["track_duration"] == "0:06", nv_entries[0]
+    assert nv_entries[0]["track_duration_sec"] == 6.0, nv_entries[0]
+    assert "[warning] Damaged media in VTS_01 (0:06) at 0:00-0:02 " in buf_nv.getvalue(), buf_nv.getvalue()
 
     out_clean = os.path.join(tmpdir, "CleanRanges.tdvd")
     res_clean = subprocess.run(
@@ -694,6 +753,7 @@ def test_damaged_ranges_logging_and_metadata(tmpdir: str) -> None:
     )
     assert res_clean.returncode == 0, f"clean convert failed:\n{res_clean.stdout}\n{res_clean.stderr}"
     assert "Damaged media" not in res_clean.stdout
+    assert "Disc damage summary" not in res_clean.stdout
     assert "damaged_ranges" not in tinydvd_archive.read_metadata(out_clean)
     print("  - damaged_ranges coalescing, warning log, and metadata.json: OK")
 
