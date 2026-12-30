@@ -272,6 +272,7 @@ class _FakeLibDvdRead:
         self.fail_blocks = fail_blocks or {}
         self.bad_blocks = bad_blocks or {}
         self.read_calls = 0
+        self.read_counts: list[int] = []
         self._handles: dict[int, tuple[int, int, int]] = {}
         self._next_h = 10
 
@@ -328,6 +329,7 @@ class _FakeLibDvdRead:
 
     def DVDReadBlocks(self, h: int, block_off: int, count: int, buf) -> int:
         self.read_calls += 1
+        self.read_counts.append(count)
         vts, domain, _ = self._handles[h]
         data = self.files[(vts, domain)]
         if (vts, domain, block_off) in self.fail_blocks:
@@ -719,6 +721,28 @@ def test_rip_backoff_ejection_and_nonblocking_status(tmpdir: str) -> None:
     assert got_bo[32 * SECTOR_SIZE:] == vts1_vob[32 * SECTOR_SIZE:]
     assert rep["padded_blocks_by_file"] == {"VTS_01_1.VOB": 32}, rep
     assert fake_bo.read_calls == 6, f"expected 6 read calls with backoff, got {fake_bo.read_calls}"
+
+    # 1b. Single ECC-block (16-sector) probing inside damaged stretches + live skip progress
+    # 320 blocks with 0..255 bad, 256..319 good, chunk_blocks=64:
+    # calls: 64(bad->skip 64), 16(bad->skip 64), 16(bad->skip 128), 16(good->recover), 48(good)
+    big_vob = b"".join(bytes([i & 0xFF]) * SECTOR_SIZE for i in range(320))
+    fake_ecc = _FakeLibDvdRead(
+        files={
+            (0, tinydvd_rip.DVD_READ_INFO_FILE): vmg,
+            (1, tinydvd_rip.DVD_READ_INFO_FILE): vts1_ifo,
+            (1, tinydvd_rip.DVD_READ_TITLE_VOBS): big_vob,
+        },
+        bad_blocks={(1, tinydvd_rip.DVD_READ_TITLE_VOBS): set(range(256))},
+    )
+    ecc_logs: list[str] = []
+    out_ecc = os.path.join(tmpdir, "rip_ecc_probe")
+    rep_ecc = tinydvd_rip.rip_disc("/dev/fake", out_ecc, lib=fake_ecc, log=ecc_logs.append, chunk_blocks=64)
+    got_ecc = open(os.path.join(out_ecc, "VIDEO_TS", "VTS_01_1.VOB"), "rb").read()
+    assert got_ecc[:256 * SECTOR_SIZE] == b"\x00" * (256 * SECTOR_SIZE)
+    assert got_ecc[256 * SECTOR_SIZE:] == big_vob[256 * SECTOR_SIZE:]
+    assert rep_ecc["padded_blocks_by_file"] == {"VTS_01_1.VOB": 256}, rep_ecc
+    assert fake_ecc.read_counts == [64, 16, 16, 16, 48], fake_ecc.read_counts
+    assert any("skipping damaged area" in l for l in ecc_logs), ecc_logs
 
     # 2. Mid-rip ejection stops after 2 consecutive zero reads instead of padding the whole file
     fake_ej = _FakeLibDvdRead(

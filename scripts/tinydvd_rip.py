@@ -35,6 +35,7 @@ except ImportError:
 
 SECTOR_SIZE = 2048
 CHUNK_BLOCKS = 512  # 1 MiB, matches dvdbackup -r m
+PROBE_BLOCKS = 16  # 1 DVD ECC block (32 KB) for fast probing inside damaged areas
 MAX_PART_BLOCKS = 524288  # 1024 MiB split if DVDFileStat doesn't report parts
 
 DVD_READ_INFO_FILE = 0
@@ -313,7 +314,7 @@ def _copy_vob_parts(
     padded_by_file = report["padded_blocks_by_file"]
     errors_by_file = report["read_errors_by_file"]
 
-    def emit_progress(fname: str, force: bool = False) -> None:
+    def emit_progress(fname: str, force: bool = False, skipping: bool = False) -> None:
         now = time.monotonic()
         if not force and (now - state["last_emit"]) < 0.5:
             return
@@ -321,6 +322,14 @@ def _copy_vob_parts(
         total = max(1, state["total_bytes"])
         done = min(state["done_bytes"], total)
         pct = min(99.9, int(1000 * done / total) / 10.0)
+        bad = padded_by_file.get(fname, 0)
+        if skipping and bad > 0:
+            log(
+                f"[progress] {pct:.1f}% | Ripping {fname}: {pct:.1f}% "
+                f"({_format_size(done)}/{_format_size(state['total_bytes'])}, "
+                f"skipping damaged area — {_format_size(bad * SECTOR_SIZE)} skipped)"
+            )
+            return
         elapsed = max(0.001, now - state["t0"])
         speed_mb = (done / (1024.0 * 1024.0)) / elapsed
         speed_str = f", {speed_mb:.1f} MB/s" if elapsed >= 0.5 and speed_mb >= 0.1 else ""
@@ -329,6 +338,7 @@ def _copy_vob_parts(
             f"({_format_size(done)}/{_format_size(state['total_bytes'])}{speed_str})"
         )
 
+    probe_blocks = min(PROBE_BLOCKS, chunk_blocks)
     try:
         for fname, nblocks in parts:
             if nblocks <= 0:
@@ -338,29 +348,33 @@ def _copy_vob_parts(
             warned_this_file = False
             emit_progress(fname, force=True)
             with open(out_path, "wb") as fout:
-                consecutive_zero_reads = 0
+                consecutive_errors = 0
                 while rem > 0:
-                    count = min(chunk_blocks, rem)
+                    # Drop to single ECC-block probes inside damaged stretches so the
+                    # drive doesn't grind through 32 ECC blocks on every failed read.
+                    count = min(probe_blocks if consecutive_errors > 0 else chunk_blocks, rem)
                     got = int(lib.DVDReadBlocks(f, block_offset, count, buf))
                     if got == count:
                         fout.write(buf_view[:count * SECTOR_SIZE])
-                        consecutive_zero_reads = 0
+                        consecutive_errors = 0
                         step = count
+                        skipping = False
                     else:
+                        skipping = True
                         if got > 0:
                             fout.write(buf_view[:got * SECTOR_SIZE])
-                            consecutive_zero_reads = 0
+                            consecutive_errors = max(1, consecutive_errors)
                             step = count
                             pad = count - got
                         else:
-                            consecutive_zero_reads += 1
-                            if consecutive_zero_reads >= 2 and src and tinydvd_archive is not None:
+                            consecutive_errors += 1
+                            if consecutive_errors >= 2 and src and tinydvd_archive is not None:
                                 drive_err = tinydvd_archive.optical_drive_problem(src)
                                 if drive_err:
                                     raise RuntimeError(
                                         f"Disc was ejected or became unreadable while ripping ({drive_err})"
                                     )
-                            mult = 1 if consecutive_zero_reads <= 2 else (1 << min(consecutive_zero_reads - 2, 3))
+                            mult = 1 if consecutive_errors <= 2 else (1 << min(consecutive_errors - 2, 3))
                             step = min(rem, chunk_blocks * mult)
                             pad = step
                         if pad > 0:
@@ -380,7 +394,7 @@ def _copy_vob_parts(
                     block_offset += step
                     rem -= step
                     state["done_bytes"] += step * SECTOR_SIZE
-                    emit_progress(fname)
+                    emit_progress(fname, force=skipping, skipping=skipping)
             files_written += 1
             bad_blocks = padded_by_file.get(fname, 0)
             if bad_blocks > 0:
