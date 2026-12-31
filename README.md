@@ -438,6 +438,50 @@ This runs the C tests (MVOB parser, subtitle compositor, DVD VM, desktop playbac
 
 ---
 
+## Frequently Asked Questions
+
+### "Why no Windows support?"
+
+Right now releasing this as source makes the most sense for me. When things settle down I might do binary builds, at which point a Windows executable could make sense.
+
+### "How is this different from handbrake?"
+
+Handbrake doesn't keep the menus. Typically with Handbrake you save just the main movie, or you can save the individual tracks and figure out which ones are special features by hand, etc. TinyDVD keeps the menus, and produces a single file that functionally behaves like the original DVD when you launch it. Which one you prefer depends on how you feel about DVD menus (I enjoy them, in a retro way) and how much time you want to put into manually preserving special features.
+
+### "How is this different from dvdshrink?"
+
+dvdshrink's big advantage is that it produces an actual DVD. To do that and still save space, you have to either discard parts you don't need, or reencode at a lower MPEG2 quality level. So either you give up content, or you give up significant quality, or both. Handbrake and TinyDVD both use H.264, which preserves **most** of the original quality while saving \~50% of the space or more.
+
+### "Why no Blu-Ray support?"
+
+It's quite a different format to start with, I don't personally have a Blu-Ray drive, and a lot of Blu-Rays are already using H.264 compression natively (not all apparently, but in general I can't assume there would be much of an improvement in disk space).
+
+### "What if I prefer zero quality loss over saving disk space?"
+
+If that's your preference, I suggest that you use `dvdbackup` and then use `vlc` to play the resulting folder.
+
+### "Why did you choose H.264 compression?"
+
+It's well-optimized for low-resolution video (DVD is considered quite low resolution these days), and people usually trust it as a next step after DVD (it's the default in Handbrake). A lot of newer codecs are mostly optimized for high resolution. But I could make the video codec configurable if there's interest. That would also make a nice open source contribution.
+
+### "How can I help?"
+
+Import your DVDs. Play them, watch them, give me feedback on the outcome as compared to the actual DVD. Send me the import logs if there are failures. Send me pull requests with improvements and fixes.
+
+### "How do I contribute to the code?"
+
+Please only do this if you are actually using TinyDVD. Contributions should come from a place like:
+
+**"I hit a bug and I fixed it and I've verified the fix with my actual DVD,"** or
+
+**"I added a feature based on a real need and I've verified that it works with my actual DVD."**
+
+This cuts down on low-effort AI contributions (AI is allowed).
+
+Thanks!
+
+---
+
 ## License & Third-Party Dependencies
 
 TinyDVD's own source code is licensed under the **MIT License** (see [`LICENSE.md`](LICENSE.md)).
