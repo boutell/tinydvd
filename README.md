@@ -103,6 +103,10 @@ It should be intuitive, but here's the stuff that will speed you up:
 
 `tinydvd --help` prints the same list. Both the desktop player HUD and the web player also provide on-screen playback controls, mute, a seek bar, a virtual remote, and the `?` shortcuts modal.
 
+## If your DVD contains errors
+
+`tinydvd` will recover as best it can during the import. Areas that are not corrupted in the original DVD should play correctly. At the end of the import, `tinydvd` will tell you what time ranges are damaged and how long those tracks are, to give you an idea as to whether the damage is actually in the main movie or not.
+
 ## Advanced Stuff
 
 See [advanced stuff](./advanced-stuff.md) for manual installation, development, command line operation, etc.
